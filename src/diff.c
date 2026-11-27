@@ -111,25 +111,27 @@ static __attribute__((noinline, cold)) int ensure_heap(uint32_t heap_end_off) {
   return 1;
 }
 
-static inline uint64_t hash_o1(const uint8_t* p, uint32_t len) {
-  uint64_t h = (uint64_t)len * 0x9e3779b185ebca87ULL;
+// Ultra-fast 32-bit O(1) hash (skips trailing \n bytes when len>=8 for max entropy!)
+// Exactness is 100% enforced by exact len + bytes_eq verification on every table hit.
+static inline uint32_t hash32_o1(const uint8_t* p, uint32_t len) {
+  uint32_t h = len * 2654435761u;
   if (__builtin_expect(len >= 8u, 1)) {
-    uint64_t a, b;
-    __builtin_memcpy(&a, p, 8);
-    __builtin_memcpy(&b, p + len - 8u, 8);
-    h = (h ^ a) * 0xbf58476d1ce4e5b9ULL ^ (b * 0x94d049bb133111ebULL);
-  } else if (len >= 4u) {
     uint32_t a, b;
     __builtin_memcpy(&a, p, 4);
-    __builtin_memcpy(&b, p + len - 4u, 4);
-    h ^= ((uint64_t)a | ((uint64_t)b << 32)) * 0xbf58476d1ce4e5b9ULL;
+    __builtin_memcpy(&b, p + len - 6u, 4);
+    h ^= a * 2246822519u;
+    h = (h ^ (h >> 15)) * 3266489917u;
+    h ^= b * 668265263u;
+  } else if (len >= 4u) {
+    uint32_t a;
+    __builtin_memcpy(&a, p, 4);
+    h ^= a * 2246822519u;
   } else if (len > 0u) {
-    uint32_t v = (uint32_t)p[0] | ((uint32_t)p[len >> 1] << 8) | ((uint32_t)p[len - 1u] << 16);
-    h ^= (uint64_t)v * 0xbf58476d1ce4e5b9ULL;
+    h ^= ((uint32_t)p[0] | ((uint32_t)p[len - 1u] << 8)) * 2246822519u;
   }
-  h ^= h >> 33;
-  h *= 0xbf58476d1ce4e5b9ULL;
-  h ^= h >> 29;
+  h ^= h >> 16;
+  h *= 2246822519u;
+  h ^= h >> 13;
   return h;
 }
 
@@ -255,9 +257,9 @@ static __attribute__((noinline, cold)) int ensure_line_cap(uint32_t need) {
   __builtin_memset(nht, 0, new_ht_cap * 4u);
   uint32_t mask = new_ht_cap - 1u;
   for (uint32_t id = 1u; id <= g_distinct; id++) {
-    uint64_t h = hash_o1(g_in_buf + nmeta[id].off, nmeta[id].len);
-    uint32_t tag = (uint32_t)(h >> (64u - (32u - ID_BITS)));
-    uint32_t slot = (uint32_t)h & mask;
+    uint32_t h = hash32_o1(g_in_buf + nmeta[id].off, nmeta[id].len);
+    uint32_t tag = h >> ID_BITS;
+    uint32_t slot = h & mask;
     while (nht[slot] != 0u) slot = (slot + 1u) & mask;
     nht[slot] = (tag << ID_BITS) | id;
   }
@@ -273,9 +275,9 @@ static __attribute__((noinline, cold)) int rehash_ht(uint32_t distinct) {
   uint32_t mask = new_cap - 1u;
   IdMeta* meta = g_meta;
   for (uint32_t id = 1u; id <= distinct; id++) {
-    uint64_t h = hash_o1(g_in_buf + meta[id].off, meta[id].len);
-    uint32_t tag = (uint32_t)(h >> (64u - (32u - ID_BITS)));
-    uint32_t slot = (uint32_t)h & mask;
+    uint32_t h = hash32_o1(g_in_buf + meta[id].off, meta[id].len);
+    uint32_t tag = h >> ID_BITS;
+    uint32_t slot = h & mask;
     while (nht[slot] != 0u) slot = (slot + 1u) & mask;
     nht[slot] = (tag << ID_BITS) | id;
   }
@@ -359,6 +361,14 @@ static inline uint8_t* put_line_unchecked(uint8_t* dst, const uint8_t* src, uint
   return dst + len;
 }
 
+static __attribute__((noinline)) uint8_t* put_line_range(uint8_t* dst, const uint32_t* offs, const uint8_t* in_buf, int32_t from, int32_t to, uint8_t op) {
+  for (int32_t k = from; k < to; k++) {
+    uint32_t loff = offs[k];
+    dst = put_line_unchecked(dst, in_buf + loff, op, offs[k + 1] - loff);
+  }
+  return dst;
+}
+
 static __attribute__((noinline, cold)) void emit_line_checked(uint8_t op, uint32_t rel_off, uint32_t len, int is_bare) {
   if (g_out_pos + len + 24u > OUT_CAP) out_flush_now();
   if (len + 24u <= OUT_CAP) {
@@ -428,12 +438,12 @@ static __attribute__((noinline, cold)) void emit_hunk_slow(
 
 // ---------- Hash Table Intern / Lookup (non-inlined cold fallback keeps WASM tiny!) ----------
 
-static __attribute__((noinline)) uint32_t ht_intern_a(uint32_t line_idx, uint32_t rel_off, uint32_t len, uint32_t* p_distinct) {
+static inline uint32_t ht_intern_a_inline(uint32_t line_idx, uint32_t rel_off, uint32_t len, uint32_t* p_distinct) {
   const uint8_t* ptr = g_in_buf + rel_off;
-  uint64_t h = hash_o1(ptr, len);
-  uint32_t tag_shifted = (uint32_t)(h >> (64u - (32u - ID_BITS))) << ID_BITS;
+  uint32_t h = hash32_o1(ptr, len);
+  uint32_t tag_shifted = h & ~ID_MASK;
   uint32_t mask = g_ht_cap - 1u;
-  uint32_t slot = (uint32_t)h & mask;
+  uint32_t slot = h & mask;
   uint32_t* ht = g_ht;
   IdMeta* meta = g_meta;
   for (;;) {
@@ -442,12 +452,12 @@ static __attribute__((noinline)) uint32_t ht_intern_a(uint32_t line_idx, uint32_
       uint32_t id = ++(*p_distinct);
       g_distinct = id;
       ht[slot] = tag_shifted | id;
-      IdMeta* m = &meta[id];
 #ifdef JSON_ONLY
-      m->off_len = (rel_off << 10) | len;
-      m->a_pos = (uint16_t)line_idx;
-      m->b_pos = 0u;
+      // Single 64-bit store writes off_len (low 32), a_pos (bits 32..47), and b_pos=0 (bits 48..63)!
+      uint64_t packed = (uint64_t)((rel_off << 10) | len) | ((uint64_t)(uint16_t)line_idx << 32);
+      __builtin_memcpy(&meta[id], &packed, 8);
 #else
+      IdMeta* m = &meta[id];
       m->off = rel_off;
       m->len = len;
       m->a_pos = (int32_t)line_idx;
@@ -475,12 +485,16 @@ static __attribute__((noinline)) uint32_t ht_intern_a(uint32_t line_idx, uint32_
   }
 }
 
+static __attribute__((noinline)) uint32_t ht_intern_a(uint32_t line_idx, uint32_t rel_off, uint32_t len, uint32_t* p_distinct) {
+  return ht_intern_a_inline(line_idx, rel_off, len, p_distinct);
+}
+
 static __attribute__((noinline)) uint32_t ht_lookup_b(uint32_t rel_off, uint32_t len) {
   const uint8_t* ptr = g_in_buf + rel_off;
-  uint64_t h = hash_o1(ptr, len);
-  uint32_t tag_shifted = (uint32_t)(h >> (64u - (32u - ID_BITS))) << ID_BITS;
+  uint32_t h = hash32_o1(ptr, len);
+  uint32_t tag_shifted = h & ~ID_MASK;
   uint32_t mask = g_ht_cap - 1u;
-  uint32_t slot = (uint32_t)h & mask;
+  uint32_t slot = h & mask;
   const uint32_t* ht = g_ht;
   const IdMeta* meta = g_meta;
   for (;;) {
@@ -986,26 +1000,12 @@ static int diff_and_emit(uint32_t n, uint32_t m, int old_bare, int new_bare) {
       int32_t at = old_start;
       for (int32_t ci = i; ci < h_end; ci++) {
         const Change* c = &changes[ci];
-        for (; at < c->o; at++) {
-          uint32_t loff = a_off[at];
-          dst = put_line_unchecked(dst, in_buf + loff, '=', a_off[at + 1] - loff);
-        }
-        int32_t d_end = c->o + c->dels;
-        for (int32_t k = c->o; k < d_end; k++) {
-          uint32_t loff = a_off[k];
-          dst = put_line_unchecked(dst, in_buf + loff, '-', a_off[k + 1] - loff);
-        }
-        int32_t i_end = c->p + c->ins;
-        for (int32_t k = c->p; k < i_end; k++) {
-          uint32_t loff = b_off[k];
-          dst = put_line_unchecked(dst, in_buf + loff, '+', b_off[k + 1] - loff);
-        }
-        at = d_end;
+        if (at < c->o) dst = put_line_range(dst, a_off, in_buf, at, c->o, '=');
+        if (c->dels > 0) dst = put_line_range(dst, a_off, in_buf, c->o, c->o + c->dels, '-');
+        if (c->ins > 0) dst = put_line_range(dst, b_off, in_buf, c->p, c->p + c->ins, '+');
+        at = c->o + c->dels;
       }
-      for (; at < old_end; at++) {
-        uint32_t loff = a_off[at];
-        dst = put_line_unchecked(dst, in_buf + loff, '=', a_off[at + 1] - loff);
-      }
+      if (at < old_end) dst = put_line_range(dst, a_off, in_buf, at, old_end, '=');
     } else {
       g_out_pos = cur_pos;
       emit_hunk_slow(changes, i, h_end, old_start, old_end, new_start, new_end, n, m, old_bare, new_bare);
@@ -1081,7 +1081,7 @@ static int scan_a_json(uint32_t pos, uint32_t buf_end, uint32_t* out_end, uint32
             return ST_FALLBACK_JSON;
           }
           a_off[n] = line_start;
-          a_id[n] = (Lid)ht_intern_a(n, line_start, llen, p_distinct);
+          a_id[n] = (Lid)ht_intern_a_inline(n, line_start, llen, p_distinct);
           n++;
           line_start = lend;
         } else {
