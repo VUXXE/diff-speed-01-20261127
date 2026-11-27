@@ -1,5 +1,5 @@
 'use strict';
-require('node:v8').setFlagsFromString('--no-incremental-marking --no-wasm-tier-up --no-wasm-dynamic-tiering --no-wasm-lazy-compilation');
+require('node:v8').setFlagsFromString('--no-incremental-marking --no-wasm-tier-up --no-wasm-dynamic-tiering --wasm-lazy-compilation');
 const fs = require('node:fs');
 
 const INPUT_DIR = process.env.MAKEFUN_INPUT_DIR || '/input';
@@ -10,8 +10,9 @@ const SOFT_FILL = 2621440;
 const INIT_LINE_CAP = 42000;
 const INIT_HT_CAP = 65536;
 
-const memory = new WebAssembly.Memory({ initial: 84 });
+const memory = new WebAssembly.Memory({ initial: 82 });
 let u8 = new Uint8Array(memory.buffer);
+let ctrl;
 const outFd = fs.openSync(OUTPUT_DIR + '/answers.json', 'w', 0o644);
 const inFd = fs.openSync(INPUT_DIR + '/cases.json', 'r');
 
@@ -24,30 +25,35 @@ const ex = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(__dir
       if (minBytes <= cur) return cur;
       memory.grow(((minBytes - cur + 65535) >>> 16) + 16);
       u8 = new Uint8Array(memory.buffer);
+      ctrl = new Uint32Array(memory.buffer, ctrlOff, 8);
       return memory.buffer.byteLength;
     },
   },
 }).exports;
 
 let inCap = INIT_IN_CAP;
-let inBase = ex.init_layout(inCap, INIT_LINE_CAP, INIT_HT_CAP, memory.buffer.byteLength);
+const ctrlOff = ex.init_layout(inCap, INIT_LINE_CAP, INIT_HT_CAP, memory.buffer.byteLength);
+ctrl = new Uint32Array(memory.buffer, ctrlOff, 8);
+let inBase = ctrl[0];
 let bufStart = inBase;
 let bufEnd = inBase;
 let eof = false;
-let caseIdx = 0;
 
 function refill(mode) {
   const avail = bufEnd - bufStart;
   if (mode === 2) {
     const saved = u8.slice(bufStart, bufEnd);
+    const savedCaseIdx = ctrl[6];
     inCap = Math.max(inCap * 2, avail + 2097152);
     const need = inCap + 4194304;
     if (memory.buffer.byteLength < need) {
       memory.grow(((need - memory.buffer.byteLength + 65535) >>> 16) + 16);
       u8 = new Uint8Array(memory.buffer);
     }
-    inBase = ex.init_layout(inCap, INIT_LINE_CAP, INIT_HT_CAP, memory.buffer.byteLength);
-    ex.set_case_idx(caseIdx);
+    ex.init_layout(inCap, INIT_LINE_CAP, INIT_HT_CAP, memory.buffer.byteLength);
+    ctrl = new Uint32Array(memory.buffer, ctrlOff, 8);
+    ctrl[6] = savedCaseIdx;
+    inBase = ctrl[0];
     u8.set(saved, inBase);
     bufStart = inBase;
     bufEnd = inBase + saved.length;
@@ -70,22 +76,20 @@ for (;;) {
   if (!eof && (bufEnd - bufStart) < 2520000) refill(0);
   const st = ex.process_next_case(bufStart, bufEnd);
   if (st === 0) {
-    bufStart = ex.get_next_pos();
-    caseIdx++;
+    bufStart = ctrl[3];
   } else if (st === 1) {
-    const rem = ex.get_out_pos();
-    if (rem > 0) fs.writeSync(outFd, u8, ex.get_out_base(), rem);
+    const rem = ctrl[2];
+    if (rem > 0) fs.writeSync(outFd, u8, ctrl[1], rem);
     break;
   } else if (st === 2) {
     if (eof) throw new Error('Unexpected EOF in cases.json');
     refill((bufStart === inBase && bufEnd === inBase + inCap) ? 2 : 1);
   } else if (st === 3) {
-    const fbStart = ex.get_fb_start();
-    const fbEnd = ex.get_fb_end();
-    bufStart = ex.get_next_pos();
-    require('./fb.cjs')(memory.buffer, fbStart, fbEnd, outFd, caseIdx);
-    caseIdx++;
-    ex.set_case_idx(caseIdx);
+    const fbStart = ctrl[4];
+    const fbEnd = ctrl[5];
+    bufStart = ctrl[3];
+    require('./fb.cjs')(memory.buffer, fbStart, fbEnd, outFd, ctrl[6]);
+    ctrl[6] = ctrl[6] + 1;
   } else {
     throw new Error('WASM diff error: ' + st);
   }

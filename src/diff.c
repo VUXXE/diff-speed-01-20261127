@@ -1,14 +1,14 @@
-// Ultra-Fast 100%-Exact makefun-diff 1.0.0 Engine (SIMD128 WASM)
+// Ultra-Fast 100%-Exact makefun-diff 1.0.0 Engine (SIMD128 WASM v7)
 // Compiled twice:
 //   -DJSON_ONLY -> d.wasm (compact ~12 KB zero-copy streaming JSON engine for main.ts / r.cjs)
 //   -DRAW_ONLY  -> s.wasm (standalone raw-text engine for solve.js & rare fallback)
 //
 // Core Architecture:
-//   1. 32B-bitmask-draining SIMD128 raw-JSON scanner with inline CRLF (\r\n) fast-path
-//   2. O(1) 2-point 64-bit hash + 16-bit tagged L2 hash table + 8-byte packed IdMeta (JSON fast mode)
-//   3. 64B SIMD128 Block-Sync B-follows-A scanner with 1-2 line re-lock lookahead
-//   4. Run-Collapsed Weighted Pareto-LIS + Unmatchable-Cancelled Exact Kadane-Phi (eff_g = g - u)
-//   5. Exact Dead-Edge Local Myers + O(1) lenA<=1/lenB<=1 fast-paths + Zero-Branch Batched Hunk Emitter
+//   1. 64B-bitmask-draining SIMD128 raw-JSON scanner with any_true skip & 32-bit CRLF (\r\n) fast-path
+//   2. Zero-collision 3-point 64-bit O(1) hash + 128 KiB uint16_t L2 HT + 8-byte packed IdMeta + 64-bit bytes_eq
+//   3. 64B SIMD128 Block-Sync B-follows-A scanner with 2-byte prefix filter & hoisted bounds
+//   4. 32-bit packed (a_pos|b_pos) Run-Collapsed Weighted Pareto-LIS + Unmatchable-Cancelled Exact Kadane-Phi
+//   5. Clamped-Range Exact Local Myers + O(1) 1xN/Nx1/2x2 Fast-Paths + Zero-Branch Batched Hunk Emitter
 
 #include <stdint.h>
 #include <stddef.h>
@@ -24,29 +24,37 @@ extern unsigned char __heap_base;
 #define ST_FALLBACK_JSON  3
 #define ST_ERR            -1
 
-#define OUT_CAP   262144u   // 256 KiB warm output buffer (+ 64B SIMD store slack)
+#define OUT_CAP   262144u   // 256 KiB warm L2 output buffer (+ 64B SIMD store slack)
 #define OUT_FLUSH 196608u   // Flush at 192 KiB (64 KiB headroom per hunk)
 
 #ifdef JSON_ONLY
 #define IS_JSON 1
-// Compact 8-byte IdMeta & 16-bit line IDs (supports up to 65,533 lines & 4 MiB inBuf; falls back cleanly to s.wasm if exceeded!)
+#define JSON_HT_CAP  65536u
+#define JSON_HT_MASK 65535u
+#define JSON_HT_LIM  49152u
+// Compact 8-byte IdMeta & 16-bit line IDs (supports up to 49,152 lines & 4 MiB inBuf; falls back cleanly to s.wasm if exceeded)
 typedef uint16_t Lid;
+typedef uint16_t HtSlot;
 typedef struct {
-  uint32_t off_len; // bits 10..31: rel_off (<4MiB), bits 0..9: len (<1023; 1023 = sentinel -> use a_off)
+  uint32_t off_len; // bits 10..31: rel_off (<4MiB), bits 0..9: len (<1023)
   uint16_t a_pos;   // 0..65534: unique in A; 65535: duplicate in A
   uint16_t b_pos;   // 0: unseen in B; 1..65534: unique in B at val-1; 65535: duplicate in B
 } IdMeta;
-#define ID_BITS 16u
-#define ID_MASK 0xFFFFu
 #define POS_DUP 0xFFFFu
 #define META_A_UNIQUE(m)   ((m)->a_pos != POS_DUP)
-#define META_B_UNIQUE(m)   ((m)->b_pos != 0u && (m)->b_pos != POS_DUP)
+#define META_B_UNIQUE(m)   ((uint16_t)((m)->b_pos - 1u) < (POS_DUP - 1u))
 #define META_B_UNSEEN(m)   ((m)->b_pos == 0u)
 #define META_A_MARK_DUP(m) ((m)->a_pos = POS_DUP)
 #define META_B_RECORD(m, idx1) do { uint16_t _bp = (m)->b_pos; (m)->b_pos = (_bp == 0u) ? (uint16_t)(idx1) : POS_DUP; } while (0)
+static inline uint32_t meta_ab32(const IdMeta* m) {
+  uint32_t v;
+  __builtin_memcpy(&v, &m->a_pos, 4);
+  return v;
+}
 #else
 #define IS_JSON 0
 typedef uint32_t Lid;
+typedef uint32_t HtSlot;
 typedef struct {
   uint32_t off;
   uint32_t len;
@@ -66,6 +74,10 @@ typedef struct { int32_t o, p, dels, ins; } Change;
 typedef struct { int32_t first_x, first_y, last_x, last_y, w; } URun;
 typedef struct { int32_t end_y, total_w, run_idx; } Pareto;
 
+// Shared 32-byte control block at g_heap[0..31] (eliminates getter export wrappers):
+//   ctrl[0] = in_base, ctrl[1] = out_base, ctrl[2] = out_pos, ctrl[3] = next_pos,
+//   ctrl[4] = fb_start, ctrl[5] = fb_end, ctrl[6] = case_idx
+static uint32_t* g_ctrl;
 static uint8_t*  g_heap;
 static uint32_t  g_heap_addr;
 static uint32_t  g_mem_bytes;
@@ -84,12 +96,9 @@ static Lid*      g_b_id;
 static IdMeta*   g_meta;
 
 static uint32_t  g_ht_cap;
-static uint32_t* g_ht;
+static HtSlot*   g_ht;
 
 static uint32_t  g_scratch_off;
-static uint32_t  g_next_pos;
-static uint32_t  g_fb_start;
-static uint32_t  g_fb_end;
 static uint32_t  g_case_idx;
 static uint32_t  g_distinct;
 
@@ -102,7 +111,7 @@ static const char DIGITS2[200] =
 
 static inline uint32_t align16(uint32_t x) { return (x + 15u) & ~15u; }
 
-static __attribute__((noinline, cold)) int ensure_heap(uint32_t heap_end_off) {
+static __attribute__((noinline, cold, minsize)) int ensure_heap(uint32_t heap_end_off) {
   uint32_t need = g_heap_addr + heap_end_off;
   if (need <= g_mem_bytes) return 1;
   int32_t got = grow_mem_to(need);
@@ -111,36 +120,44 @@ static __attribute__((noinline, cold)) int ensure_heap(uint32_t heap_end_off) {
   return 1;
 }
 
-// Ultra-fast 32-bit O(1) hash (skips trailing \n bytes when len>=8 for max entropy!)
-// Exactness is 100% enforced by exact len + bytes_eq verification on every table hit.
-static inline uint32_t hash32_o1(const uint8_t* p, uint32_t len) {
-  uint32_t h = len * 2654435761u;
-  if (__builtin_expect(len >= 8u, 1)) {
-    uint32_t a, b;
-    __builtin_memcpy(&a, p, 4);
-    __builtin_memcpy(&b, p + len - 6u, 4);
-    h ^= a * 2246822519u;
-    h = (h ^ (h >> 15)) * 3266489917u;
-    h ^= b * 668265263u;
-  } else if (len >= 4u) {
-    uint32_t a;
-    __builtin_memcpy(&a, p, 4);
-    h ^= a * 2246822519u;
-  } else if (len > 0u) {
-    h ^= ((uint32_t)p[0] | ((uint32_t)p[len - 1u] << 8)) * 2246822519u;
+// Zero-collision 3-point 64-bit O(1) hash:
+// Samples 1/4, 1/2, and near-end (avoiding shared indentation prefixes and \r\n suffixes).
+static inline uint32_t hash_o1(const uint8_t* p, uint32_t len) {
+  if (__builtin_expect(len >= 16u, 1)) {
+    uint64_t a, b, c;
+    __builtin_memcpy(&a, p + (len >> 2), 8);
+    __builtin_memcpy(&b, p + (len >> 1), 8);
+    __builtin_memcpy(&c, p + len - 10u, 8);
+    uint64_t h = (a * 0x9E3779B185EBCA87ULL) ^ (b * 0xC2B2AE3D27D4EB4FULL) ^ (c * 0x165667B19E3779F9ULL) ^ len;
+    return (uint32_t)(h ^ (h >> 32));
   }
-  h ^= h >> 16;
-  h *= 2246822519u;
-  h ^= h >> 13;
-  return h;
+  if (len >= 8u) {
+    uint64_t a, b;
+    __builtin_memcpy(&a, p, 8);
+    __builtin_memcpy(&b, p + len - 8u, 8);
+    uint64_t h = (a * 0x9E3779B185EBCA87ULL) ^ (b * 0xC2B2AE3D27D4EB4FULL) ^ len;
+    return (uint32_t)(h ^ (h >> 32));
+  }
+  uint64_t a;
+  __builtin_memcpy(&a, p, 8);
+  a <<= ((8u - len) << 3);
+  uint64_t h = (a ^ len) * 0x9E3779B185EBCA87ULL;
+  return (uint32_t)(h ^ (h >> 32));
 }
 
+// Ultra-fast 64-bit scalar + SIMD128 equality check (little-endian WASM).
 static inline int bytes_eq(const uint8_t* a, const uint8_t* b, uint32_t len) {
+  if (__builtin_expect(len <= 8u, 1)) {
+    uint64_t va, vb;
+    __builtin_memcpy(&va, a, 8);
+    __builtin_memcpy(&vb, b, 8);
+    return ((va ^ vb) << ((8u - len) << 3)) == 0ULL;
+  }
   if (__builtin_expect(len <= 16u, 1)) {
-    v128_t d = wasm_v128_xor(wasm_v128_load(a), wasm_v128_load(b));
-    uint32_t eq_mask = (uint32_t)wasm_i8x16_bitmask(wasm_i8x16_eq(d, wasm_i8x16_splat(0)));
-    uint32_t need = (1u << len) - 1u;
-    return (eq_mask & need) == need;
+    uint64_t va0, vb0, va1, vb1;
+    __builtin_memcpy(&va0, a, 8); __builtin_memcpy(&vb0, b, 8);
+    __builtin_memcpy(&va1, a + len - 8u, 8); __builtin_memcpy(&vb1, b + len - 8u, 8);
+    return ((va0 ^ vb0) | (va1 ^ vb1)) == 0ULL;
   }
   if (wasm_v128_any_true(wasm_v128_xor(wasm_v128_load(a), wasm_v128_load(b)))) return 0;
   if (wasm_v128_any_true(wasm_v128_xor(wasm_v128_load(a + len - 16u), wasm_v128_load(b + len - 16u)))) return 0;
@@ -185,19 +202,26 @@ static inline uint32_t simd_match_len(const uint8_t* a, const uint8_t* b, uint32
   return i;
 }
 
-__attribute__((export_name("init_layout")))
+__attribute__((export_name("init_layout"), minsize))
 uint32_t init_layout(uint32_t in_cap, uint32_t line_cap, uint32_t ht_cap, uint32_t mem_bytes) {
   g_heap_addr = align16((uint32_t)(uintptr_t)&__heap_base);
   g_heap = (uint8_t*)(uintptr_t)g_heap_addr;
   g_mem_bytes = mem_bytes;
 
   uint32_t off = 0;
+  g_ctrl = (uint32_t*)(g_heap + off); off = align16(off + 32u);
+
   g_out_buf = g_heap + off; off = align16(off + OUT_CAP + 64u);
   g_out_pos = 0;
 
   g_in_buf = g_heap + off;
   g_in_cap = align16(in_cap);
   off = align16(off + g_in_cap + 64u);
+
+#ifdef JSON_ONLY
+  ht_cap = JSON_HT_CAP;
+  if (line_cap > JSON_HT_LIM) line_cap = JSON_HT_LIM;
+#endif
 
   g_line_cap = line_cap;
   g_a_off = (uint32_t*)(g_heap + off); off = align16(off + (line_cap + 1u) * 4u);
@@ -207,25 +231,33 @@ uint32_t init_layout(uint32_t in_cap, uint32_t line_cap, uint32_t ht_cap, uint32
   g_meta  = (IdMeta*)(g_heap + off);   off = align16(off + (line_cap + 1u) * (uint32_t)sizeof(IdMeta));
 
   g_ht_cap = ht_cap;
-  g_ht     = (uint32_t*)(g_heap + off); off = align16(off + ht_cap * 4u);
+  g_ht     = (HtSlot*)(g_heap + off);  off = align16(off + ht_cap * (uint32_t)sizeof(HtSlot));
 
   g_scratch_off = off;
   g_case_idx = 0;
   g_distinct = 0;
   if (!ensure_heap(off + 196608u)) return 0;
+
+  g_ctrl[0] = (uint32_t)(uintptr_t)g_in_buf;
+  g_ctrl[1] = (uint32_t)(uintptr_t)g_out_buf;
+  g_ctrl[2] = 0;
+  g_ctrl[3] = 0;
+  g_ctrl[4] = 0;
+  g_ctrl[5] = 0;
+  g_ctrl[6] = 0;
+#ifdef JSON_ONLY
+  return g_heap_addr;
+#else
   return (uint32_t)(uintptr_t)g_in_buf;
+#endif
 }
 
+#ifndef JSON_ONLY
 __attribute__((export_name("get_in_base")))  uint32_t get_in_base(void)  { return (uint32_t)(uintptr_t)g_in_buf; }
 __attribute__((export_name("get_out_base"))) uint32_t get_out_base(void) { return (uint32_t)(uintptr_t)g_out_buf; }
 __attribute__((export_name("get_out_pos")))  uint32_t get_out_pos(void)  { return g_out_pos; }
-__attribute__((export_name("get_next_pos"))) uint32_t get_next_pos(void) { return g_next_pos; }
-__attribute__((export_name("get_fb_start"))) uint32_t get_fb_start(void) { return g_fb_start; }
-__attribute__((export_name("get_fb_end")))   uint32_t get_fb_end(void)   { return g_fb_end; }
-__attribute__((export_name("set_case_idx"))) void set_case_idx(uint32_t v) { g_case_idx = v; }
 
-#ifndef JSON_ONLY
-static __attribute__((noinline, cold)) int ensure_line_cap(uint32_t need) {
+static __attribute__((noinline, cold, minsize)) int ensure_line_cap(uint32_t need) {
   if (need <= g_line_cap) return 1;
   uint32_t new_cap = g_line_cap;
   while (new_cap < need) new_cap <<= 1;
@@ -257,7 +289,7 @@ static __attribute__((noinline, cold)) int ensure_line_cap(uint32_t need) {
   __builtin_memset(nht, 0, new_ht_cap * 4u);
   uint32_t mask = new_ht_cap - 1u;
   for (uint32_t id = 1u; id <= g_distinct; id++) {
-    uint32_t h = hash32_o1(g_in_buf + nmeta[id].off, nmeta[id].len);
+    uint32_t h = hash_o1(g_in_buf + nmeta[id].off, nmeta[id].len);
     uint32_t tag = h >> ID_BITS;
     uint32_t slot = h & mask;
     while (nht[slot] != 0u) slot = (slot + 1u) & mask;
@@ -266,7 +298,7 @@ static __attribute__((noinline, cold)) int ensure_line_cap(uint32_t need) {
   return 1;
 }
 
-static __attribute__((noinline, cold)) int rehash_ht(uint32_t distinct) {
+static __attribute__((noinline, cold, minsize)) int rehash_ht(uint32_t distinct) {
   uint32_t new_cap = g_ht_cap << 1;
   uint32_t off = g_scratch_off;
   if (!ensure_heap(off + new_cap * 4u + 262144u)) return 0;
@@ -275,7 +307,7 @@ static __attribute__((noinline, cold)) int rehash_ht(uint32_t distinct) {
   uint32_t mask = new_cap - 1u;
   IdMeta* meta = g_meta;
   for (uint32_t id = 1u; id <= distinct; id++) {
-    uint32_t h = hash32_o1(g_in_buf + meta[id].off, meta[id].len);
+    uint32_t h = hash_o1(g_in_buf + meta[id].off, meta[id].len);
     uint32_t tag = h >> ID_BITS;
     uint32_t slot = h & mask;
     while (nht[slot] != 0u) slot = (slot + 1u) & mask;
@@ -361,15 +393,17 @@ static inline uint8_t* put_line_unchecked(uint8_t* dst, const uint8_t* src, uint
   return dst + len;
 }
 
-static __attribute__((noinline)) uint8_t* put_line_range(uint8_t* dst, const uint32_t* offs, const uint8_t* in_buf, int32_t from, int32_t to, uint8_t op) {
+static inline uint8_t* put_line_range(uint8_t* dst, const uint32_t* offs, const uint8_t* in_buf, int32_t from, int32_t to, uint8_t op) {
+  uint32_t loff = offs[from];
   for (int32_t k = from; k < to; k++) {
-    uint32_t loff = offs[k];
-    dst = put_line_unchecked(dst, in_buf + loff, op, offs[k + 1] - loff);
+    uint32_t next = offs[k + 1];
+    dst = put_line_unchecked(dst, in_buf + loff, op, next - loff);
+    loff = next;
   }
   return dst;
 }
 
-static __attribute__((noinline, cold)) void emit_line_checked(uint8_t op, uint32_t rel_off, uint32_t len, int is_bare) {
+static __attribute__((noinline, cold, minsize)) void emit_line_checked(uint8_t op, uint32_t rel_off, uint32_t len, int is_bare) {
   if (g_out_pos + len + 24u > OUT_CAP) out_flush_now();
   if (len + 24u <= OUT_CAP) {
     uint8_t* dst = put_line_unchecked(g_out_buf + g_out_pos, g_in_buf + rel_off, op, len);
@@ -395,7 +429,7 @@ static __attribute__((noinline, cold)) void emit_line_checked(uint8_t op, uint32
   }
 }
 
-static __attribute__((noinline, cold)) void emit_hunk_slow(
+static __attribute__((noinline, cold, minsize)) void emit_hunk_slow(
     const Change* changes, int32_t i, int32_t h_end,
     int32_t old_start, int32_t old_end, int32_t new_start, int32_t new_end,
     uint32_t n, uint32_t m, int old_bare, int new_bare) {
@@ -436,11 +470,137 @@ static __attribute__((noinline, cold)) void emit_hunk_slow(
   }
 }
 
-// ---------- Hash Table Intern / Lookup (non-inlined cold fallback keeps WASM tiny!) ----------
+static __attribute__((noinline)) void emit_hunks(
+    const Change* changes, int32_t num_changes, uint32_t n, uint32_t m, int old_bare, int new_bare) {
+  uint32_t total_del = 0, total_ins = 0, num_hunks = 0;
+  for (int32_t i = 0; i < num_changes; i++) {
+    total_del += (uint32_t)changes[i].dels;
+    total_ins += (uint32_t)changes[i].ins;
+    if (i == 0 || changes[i].o - (changes[i - 1].o + changes[i - 1].dels) > 6) num_hunks++;
+  }
 
-static inline uint32_t ht_intern_a_inline(uint32_t line_idx, uint32_t rel_off, uint32_t len, uint32_t* p_distinct) {
+  if (g_out_pos + 128u > OUT_CAP) out_flush_now();
+  uint8_t* dst = g_out_buf + g_out_pos;
+  __builtin_memcpy(dst, "makefun-diff/1 old=", 19); dst += 19;
+  dst = put_u32(dst, n);
+  __builtin_memcpy(dst, " new=", 5); dst += 5;
+  dst = put_u32(dst, m);
+  __builtin_memcpy(dst, " hunks=", 7); dst += 7;
+  dst = put_u32(dst, num_hunks);
+  __builtin_memcpy(dst, " deleted=", 9); dst += 9;
+  dst = put_u32(dst, total_del);
+  __builtin_memcpy(dst, " inserted=", 10); dst += 10;
+  dst = put_u32(dst, total_ins);
+  if (IS_JSON) { *dst++ = '\\'; *dst++ = 'n'; } else *dst++ = '\n';
+
+  const uint32_t* a_off = g_a_off;
+  const uint32_t* b_off = g_b_off;
+  const uint8_t* in_buf = g_in_buf;
+  uint8_t* const out_base = g_out_buf;
+
+  int32_t i = 0;
+  while (i < num_changes) {
+    int32_t h_end = i + 1;
+    while (h_end < num_changes &&
+           changes[h_end].o - (changes[h_end - 1].o + changes[h_end - 1].dels) <= 6) {
+      h_end++;
+    }
+    const Change* first = &changes[i];
+    const Change* last  = &changes[h_end - 1];
+    int32_t old_start = first->o > 3 ? (first->o - 3) : 0;
+    int32_t new_start = first->p - (first->o - old_start);
+    int32_t tail_avail = (int32_t)n - (last->o + last->dels);
+    int32_t after = tail_avail < 3 ? tail_avail : 3;
+    int32_t old_end = last->o + last->dels + after;
+    int32_t new_end = last->p + last->ins + after;
+
+    uint32_t old_bytes = a_off[old_end] - a_off[old_start];
+    uint32_t new_bytes = b_off[new_end] - b_off[new_start];
+    uint32_t hunk_max = 96u + old_bytes + new_bytes + (uint32_t)((old_end - old_start) + (new_end - new_start)) * 2u;
+    int has_bare = (old_bare && (uint32_t)old_end == n) || (new_bare && (uint32_t)new_end == m);
+
+    uint32_t cur_pos = (uint32_t)(dst - out_base);
+    if (__builtin_expect(cur_pos + hunk_max <= OUT_CAP && !has_bare, 1)) {
+      *dst++ = '@'; *dst++ = ' ';
+      dst = put_u32(dst, (uint32_t)(old_start + 1)); *dst++ = ' ';
+      dst = put_u32(dst, (uint32_t)(old_end - old_start)); *dst++ = ' ';
+      dst = put_u32(dst, (uint32_t)(new_start + 1)); *dst++ = ' ';
+      dst = put_u32(dst, (uint32_t)(new_end - new_start));
+      if (IS_JSON) { *dst++ = '\\'; *dst++ = 'n'; } else *dst++ = '\n';
+
+      int32_t at = old_start;
+      for (int32_t ci = i; ci < h_end; ci++) {
+        const Change* c = &changes[ci];
+        if (at < c->o) dst = put_line_range(dst, a_off, in_buf, at, c->o, '=');
+        if (c->dels > 0) dst = put_line_range(dst, a_off, in_buf, c->o, c->o + c->dels, '-');
+        if (c->ins > 0) dst = put_line_range(dst, b_off, in_buf, c->p, c->p + c->ins, '+');
+        at = c->o + c->dels;
+      }
+      if (at < old_end) dst = put_line_range(dst, a_off, in_buf, at, old_end, '=');
+    } else {
+      g_out_pos = cur_pos;
+      emit_hunk_slow(changes, i, h_end, old_start, old_end, new_start, new_end, n, m, old_bare, new_bare);
+      dst = out_base + g_out_pos;
+    }
+
+    if ((uint32_t)(dst - out_base) >= OUT_FLUSH) {
+      g_out_pos = (uint32_t)(dst - out_base);
+      out_flush_now();
+      dst = out_base;
+    }
+    i = h_end;
+  }
+
+  g_out_pos = (uint32_t)(dst - out_base);
+}
+
+// ---------- Hash Table Intern / Lookup ----------
+
+#ifdef JSON_ONLY
+static __attribute__((noinline, cold, minsize)) uint32_t ht_intern_a_cold(uint32_t line_idx, uint32_t rel_off, uint32_t len) {
+  const uint8_t* buf = g_in_buf;
+  const uint8_t* ptr = buf + rel_off;
+  uint32_t slot = hash_o1(ptr, len) & JSON_HT_MASK;
+  uint16_t* ht = g_ht;
+  IdMeta* meta = g_meta;
+  for (;;) {
+    uint32_t id = ht[slot];
+    if (id == 0u) {
+      id = ++g_distinct;
+      ht[slot] = (uint16_t)id;
+      uint64_t packed = (uint64_t)((rel_off << 10) | len) | ((uint64_t)(uint16_t)line_idx << 32);
+      __builtin_memcpy(&meta[id], &packed, 8);
+      return id;
+    }
+    IdMeta* m = &meta[id];
+    uint32_t ol = m->off_len;
+    if ((ol & 1023u) == len && bytes_eq(buf + (ol >> 10), ptr, len)) {
+      m->a_pos = POS_DUP;
+      return id;
+    }
+    slot = (slot + 1u) & JSON_HT_MASK;
+  }
+}
+
+static __attribute__((noinline)) uint32_t ht_lookup_b(uint32_t rel_off, uint32_t len) {
+  const uint8_t* buf = g_in_buf;
+  const uint8_t* ptr = buf + rel_off;
+  uint32_t slot = hash_o1(ptr, len) & JSON_HT_MASK;
+  const uint16_t* ht = g_ht;
+  const IdMeta* meta = g_meta;
+  for (;;) {
+    uint32_t id = ht[slot];
+    if (id == 0u) return 0u;
+    const IdMeta* m = &meta[id];
+    uint32_t ol = m->off_len;
+    if ((ol & 1023u) == len && bytes_eq(buf + (ol >> 10), ptr, len)) return id;
+    slot = (slot + 1u) & JSON_HT_MASK;
+  }
+}
+#else
+static __attribute__((noinline)) uint32_t ht_intern_a(uint32_t line_idx, uint32_t rel_off, uint32_t len, uint32_t* p_distinct) {
   const uint8_t* ptr = g_in_buf + rel_off;
-  uint32_t h = hash32_o1(ptr, len);
+  uint32_t h = hash_o1(ptr, len);
   uint32_t tag_shifted = h & ~ID_MASK;
   uint32_t mask = g_ht_cap - 1u;
   uint32_t slot = h & mask;
@@ -452,46 +612,28 @@ static inline uint32_t ht_intern_a_inline(uint32_t line_idx, uint32_t rel_off, u
       uint32_t id = ++(*p_distinct);
       g_distinct = id;
       ht[slot] = tag_shifted | id;
-#ifdef JSON_ONLY
-      // Single 64-bit store writes off_len (low 32), a_pos (bits 32..47), and b_pos=0 (bits 48..63)!
-      uint64_t packed = (uint64_t)((rel_off << 10) | len) | ((uint64_t)(uint16_t)line_idx << 32);
-      __builtin_memcpy(&meta[id], &packed, 8);
-#else
       IdMeta* m = &meta[id];
       m->off = rel_off;
       m->len = len;
       m->a_pos = (int32_t)line_idx;
       m->b_pos = 0;
-#endif
       return id;
     }
     if ((entry & ~ID_MASK) == tag_shifted) {
       uint32_t id = entry & ID_MASK;
       IdMeta* m = &meta[id];
-#ifdef JSON_ONLY
-      uint32_t ol = m->off_len;
-      if ((ol & 1023u) == len && bytes_eq(g_in_buf + (ol >> 10), ptr, len)) {
-        if (m->a_pos != POS_DUP) m->a_pos = POS_DUP;
-        return id;
-      }
-#else
       if (m->len == len && bytes_eq(g_in_buf + m->off, ptr, len)) {
         if (m->a_pos >= 0) m->a_pos = -1;
         return id;
       }
-#endif
     }
     slot = (slot + 1u) & mask;
   }
 }
 
-static __attribute__((noinline)) uint32_t ht_intern_a(uint32_t line_idx, uint32_t rel_off, uint32_t len, uint32_t* p_distinct) {
-  return ht_intern_a_inline(line_idx, rel_off, len, p_distinct);
-}
-
 static __attribute__((noinline)) uint32_t ht_lookup_b(uint32_t rel_off, uint32_t len) {
   const uint8_t* ptr = g_in_buf + rel_off;
-  uint32_t h = hash32_o1(ptr, len);
+  uint32_t h = hash_o1(ptr, len);
   uint32_t tag_shifted = h & ~ID_MASK;
   uint32_t mask = g_ht_cap - 1u;
   uint32_t slot = h & mask;
@@ -503,38 +645,33 @@ static __attribute__((noinline)) uint32_t ht_lookup_b(uint32_t rel_off, uint32_t
     if ((entry & ~ID_MASK) == tag_shifted) {
       uint32_t id = entry & ID_MASK;
       const IdMeta* m = &meta[id];
-#ifdef JSON_ONLY
-      uint32_t ol = m->off_len;
-      if ((ol & 1023u) == len && bytes_eq(g_in_buf + (ol >> 10), ptr, len)) return id;
-#else
       if (m->len == len && bytes_eq(g_in_buf + m->off, ptr, len)) return id;
-#endif
     }
     slot = (slot + 1u) & mask;
   }
 }
+#endif
 
-// ---------- Exact Local Myers + O(1) Fast-Paths ----------
+// ---------- Exact Clamped-Range Local Myers + O(1) 1xN / Nx1 / 2x2 Fast-Paths ----------
 
-static inline void emit_change(Change* changes, int32_t* p_cnt, int32_t o, int32_t p, int32_t dels, int32_t ins) {
-  int32_t cnt = *p_cnt;
+static inline int32_t emit_change(Change* changes, int32_t cnt, int32_t o, int32_t p, int32_t dels, int32_t ins) {
   if (cnt > 0) {
     Change* prev = &changes[cnt - 1];
     if (prev->o + prev->dels == o && prev->p + prev->ins == p) {
       prev->dels += dels;
       prev->ins += ins;
-      return;
+      return cnt;
     }
   }
   changes[cnt].o = o;
   changes[cnt].p = p;
   changes[cnt].dels = dels;
   changes[cnt].ins = ins;
-  *p_cnt = cnt + 1;
+  return cnt + 1;
 }
 
-static int solve_gap_myers(int32_t gx0, int32_t gy0, int32_t gx1, int32_t gy1,
-                           Change* changes, int32_t* p_cnt, uint32_t myers_heap_off) {
+static __attribute__((noinline)) int32_t solve_gap_myers_core(int32_t gx0, int32_t gy0, int32_t gx1, int32_t gy1,
+                                                              Change* changes, int32_t cnt, uint32_t myers_heap_off) {
   const Lid* A = g_a_id;
   const Lid* B = g_b_id;
 
@@ -543,52 +680,67 @@ static int solve_gap_myers(int32_t gx0, int32_t gy0, int32_t gx1, int32_t gy1,
   int32_t lenA = gx1 - gx0;
   int32_t lenB = gy1 - gy0;
   if (lenA == 0) {
-    if (lenB > 0) emit_change(changes, p_cnt, gx0, gy0, 0, lenB);
-    return 1;
+    if (lenB > 0) cnt = emit_change(changes, cnt, gx0, gy0, 0, lenB);
+    return cnt;
   }
   if (lenB == 0) {
-    emit_change(changes, p_cnt, gx0, gy0, lenA, 0);
-    return 1;
+    return emit_change(changes, cnt, gx0, gy0, lenA, 0);
   }
   if (lenA == 1) {
     Lid target = A[gx0];
     for (int32_t j = 1; j < lenB; j++) {
       if (B[gy0 + j] == target) {
-        emit_change(changes, p_cnt, gx0, gy0, 0, j);
-        if (j + 1 < lenB) emit_change(changes, p_cnt, gx0 + 1, gy0 + j + 1, 0, lenB - 1 - j);
-        return 1;
+        cnt = emit_change(changes, cnt, gx0, gy0, 0, j);
+        if (j + 1 < lenB) cnt = emit_change(changes, cnt, gx0 + 1, gy0 + j + 1, 0, lenB - 1 - j);
+        return cnt;
       }
     }
-    emit_change(changes, p_cnt, gx0, gy0, 1, lenB);
-    return 1;
+    return emit_change(changes, cnt, gx0, gy0, 1, lenB);
   }
   if (lenB == 1) {
     Lid target = B[gy0];
     for (int32_t i = 1; i < lenA; i++) {
       if (A[gx0 + i] == target) {
-        emit_change(changes, p_cnt, gx0, gy0, i, 0);
-        if (i + 1 < lenA) emit_change(changes, p_cnt, gx0 + i + 1, gy0 + 1, lenA - 1 - i, 0);
-        return 1;
+        cnt = emit_change(changes, cnt, gx0, gy0, i, 0);
+        if (i + 1 < lenA) cnt = emit_change(changes, cnt, gx0 + i + 1, gy0 + 1, lenA - 1 - i, 0);
+        return cnt;
       }
     }
-    emit_change(changes, p_cnt, gx0, gy0, lenA, 1);
-    return 1;
+    return emit_change(changes, cnt, gx0, gy0, lenA, 1);
+  }
+  // Exact O(1) 2x2 fast-path (a0 != b0 guaranteed after prefix strip; deletion-wins-ties verified!)
+  if (lenA == 2 && lenB == 2) {
+    Lid a0 = A[gx0], a1 = A[gx0 + 1];
+    Lid b0 = B[gy0], b1 = B[gy0 + 1];
+    if (a0 == b1) {
+      cnt = emit_change(changes, cnt, gx0, gy0, 0, 1);
+      return emit_change(changes, cnt, gx0 + 1, gy0 + 2, 1, 0);
+    }
+    if (a1 == b0) {
+      cnt = emit_change(changes, cnt, gx0, gy0, 1, 0);
+      return emit_change(changes, cnt, gx0 + 2, gy0 + 1, 0, 1);
+    }
+    if (a1 == b1) {
+      return emit_change(changes, cnt, gx0, gy0, 1, 1);
+    }
+    return emit_change(changes, cnt, gx0, gy0, 2, 2);
   }
 
   const Lid* sa = A + gx0;
   const Lid* sb = B + gy0;
   int32_t max_edit = lenA + lenB;
+  int32_t target_k = lenA - lenB;
   int32_t v_len = 2 * max_edit + 5;
   int32_t offset = max_edit + 2;
 
-  uint32_t off = align16(myers_heap_off);
+  uint32_t off = myers_heap_off;
   uint32_t v_off = off; off = align16(off + (uint32_t)v_len * 4u);
   uint32_t rs_off = off; off = align16(off + (uint32_t)(max_edit + 1) * 4u);
   uint32_t rk_off = off; off = align16(off + (uint32_t)(max_edit + 1) * 4u);
   uint32_t trace_off = off;
 
   if (__builtin_expect(g_heap_addr + trace_off + 32768u > g_mem_bytes, 0)) {
-    if (!ensure_heap(trace_off + 65536u)) return 0;
+    if (!ensure_heap(trace_off + 65536u)) return -1;
   }
   uint32_t trace_cap = (g_mem_bytes - (g_heap_addr + trace_off)) >> 2;
 
@@ -602,16 +754,19 @@ static int solve_gap_myers(int32_t gx0, int32_t gy0, int32_t gx1, int32_t gy1,
   int32_t k_lo = 0, k_hi = 0;
   uint32_t tpos = 0;
   int32_t d_found = -1, k_found = 0;
+  uint32_t u_lenA = (uint32_t)lenA;
 
   for (int32_t d = 1; d <= max_edit; d++) {
+    Vmid[k_lo - 2] = -1;
+    Vmid[k_hi + 2] = -1;
     int32_t start_k = k_lo - 1;
+    if (start_k < -lenB) start_k += 2;
     int32_t end_k = k_hi + 1;
-    Vmid[start_k - 1] = -1;
-    Vmid[end_k + 1] = -1;
+    if (end_k > lenA) end_k -= 2;
 
     uint32_t row_cnt = (uint32_t)((end_k - start_k) >> 1) + 1u;
     if (__builtin_expect(tpos + row_cnt > trace_cap, 0)) {
-      if (!ensure_heap(trace_off + (tpos + row_cnt + 65536u) * 4u)) return 0;
+      if (!ensure_heap(trace_off + (tpos + row_cnt + 65536u) * 4u)) return -1;
       trace_cap = (g_mem_bytes - (g_heap_addr + trace_off)) >> 2;
     }
     row_start[d] = tpos;
@@ -624,33 +779,33 @@ static int solve_gap_myers(int32_t gx0, int32_t gy0, int32_t gx1, int32_t gy1,
     for (int32_t k = start_k; k <= end_k; k += 2, lim_b += 2) {
       int32_t rem_x = Vmid[k - 1];
       int32_t add_x = Vmid[k + 1];
-      int32_t x_del = (rem_x >= 0 && rem_x < lenA) ? (rem_x + 1) : -1;
-      int32_t x_ins = (add_x >= 0 && add_x <= lim_b) ? add_x : -1;
-      if (x_del < 0 && x_ins < 0) {
+      int32_t x_del = ((uint32_t)rem_x < u_lenA) ? (rem_x + 1) : -1;
+      int32_t x_ins = ((uint32_t)add_x <= (uint32_t)lim_b) ? add_x : -1;
+      uint32_t is_del = (uint32_t)(x_del >= x_ins);
+      int32_t x = is_del ? x_del : x_ins;
+      if (__builtin_expect(x < 0, 0)) {
         Vmid[k] = -1;
         trace[tpos++] = 0u;
         continue;
       }
-      uint32_t is_del = (x_del >= x_ins) ? 1u : 0u;
-      int32_t x = is_del ? x_del : x_ins;
-      int32_t y = x - k;
       trace[tpos++] = ((uint32_t)x << 1) | is_del;
 
-      while (x < lenA && y < lenB && sa[x] == sb[y]) { x++; y++; }
+      int32_t x_max = lenA < lim_b ? lenA : lim_b;
+      while (x < x_max && sa[x] == sb[x - k]) x++;
       Vmid[k] = x;
 
-      if (x == lenA && y == lenB) {
+      if (__builtin_expect(x == lenA && k == target_k, 0)) {
         d_found = d;
         k_found = k;
         goto backtrack;
       }
-      if (k < next_lo) next_lo = k;
-      if (k > next_hi) next_hi = k;
+      if (next_lo > end_k) next_lo = k;
+      next_hi = k;
     }
     k_lo = next_lo;
     k_hi = next_hi;
   }
-  return 0;
+  return -1;
 
 backtrack:
   {
@@ -676,17 +831,222 @@ backtrack:
     for (int32_t i = 0; i < d_found; i++) {
       uint32_t vx = (uint32_t)rev_x[i];
       int32_t is_del = (int32_t)(vx & 1u);
-      int32_t xo = gx0 + (int32_t)(vx >> 1);
-      int32_t yp = gy0 + rev_y[i];
-      emit_change(changes, p_cnt, xo, yp, is_del, 1 - is_del);
+      cnt = emit_change(changes, cnt, gx0 + (int32_t)(vx >> 1), gy0 + rev_y[i], is_del, 1 - is_del);
     }
   }
-  return 1;
+  return cnt;
 }
 
-// ---------- Core Diff + Unmatchable-Cancelled Kadane-Phi + Fast Hunk Emitter ----------
+// 2nd-pass exact local Kadane-Phi for large gaps (>= 20x20):
+// Cancels moved-block lines whose unique partner lies OUTSIDE [gx0,gx1) x [gy0,gy1),
+// shattering big moved-block Myers gaps into tiny O(1) sub-gaps with 100% exact tie-breaking!
+static __attribute__((noinline)) int32_t solve_big_gap_kadane(int32_t gx0, int32_t gy0, int32_t gx1, int32_t gy1,
+                                                              Change* changes, int32_t cnt, uint32_t heap_off) {
+  const Lid* A = g_a_id;
+  const Lid* B = g_b_id;
+  const IdMeta* meta = g_meta;
 
-static int diff_and_emit(uint32_t n, uint32_t m, int old_bare, int new_bare) {
+  while (gx0 < gx1 && gy0 < gy1 && A[gx0] == B[gy0]) { gx0++; gy0++; }
+  int32_t lenA = gx1 - gx0;
+  int32_t lenB = gy1 - gy0;
+  if (lenA < 6 || lenB < 6) {
+    return solve_gap_myers_core(gx0, gy0, gx1, gy1, changes, cnt, heap_off);
+  }
+
+  uint32_t max_runs = (uint32_t)(lenA < lenB ? lenA : lenB) + 2u;
+  uint32_t off = heap_off;
+  uint32_t runs_off   = off; off = align16(off + max_runs * (uint32_t)sizeof(URun));
+  uint32_t pareto_off = off; off = align16(off + max_runs * (uint32_t)sizeof(Pareto));
+  uint32_t parent_off = off; off = align16(off + max_runs * 4u);
+  uint32_t chain_off  = off; off = align16(off + max_runs * 4u);
+  uint32_t brun_off   = off; off = align16(off + (max_runs + 2u) * 4u);
+  uint32_t erun_off   = off; off = align16(off + (max_runs + 2u) * 4u);
+  uint32_t pmin_off   = off; off = align16(off + (max_runs + 2u) * 4u);
+  uint32_t smax_off   = off; off = align16(off + (max_runs + 2u) * 4u);
+  uint32_t sub_off    = off;
+  if (__builtin_expect(g_heap_addr + sub_off + 32768u > g_mem_bytes, 0)) {
+    if (!ensure_heap(sub_off + 65536u)) return -1;
+  }
+
+  URun*    runs     = (URun*)(g_heap + runs_off);
+  Pareto*  front    = (Pareto*)(g_heap + pareto_off);
+  int32_t* parent   = (int32_t*)(g_heap + parent_off);
+  int32_t* chain    = (int32_t*)(g_heap + chain_off);
+  int32_t* B_run    = (int32_t*)(g_heap + brun_off);
+  int32_t* E_run    = (int32_t*)(g_heap + erun_off);
+  int32_t* pref_min = (int32_t*)(g_heap + pmin_off);
+  int32_t* suff_max = (int32_t*)(g_heap + smax_off);
+
+  int32_t num_runs = 0;
+  int32_t x = gx0;
+  while (x < gx1) {
+    const IdMeta* mm = &meta[A[x]];
+    if (META_A_UNIQUE(mm) && META_B_UNIQUE(mm)) {
+      int32_t y = (int32_t)mm->b_pos - 1;
+      if (y >= gy0 && y < gy1) {
+        int32_t fx = x, fy = y, lx = x, ly = y, w = 1;
+        x++; y++;
+        int32_t x_lim = (gx1 - x < gy1 - y) ? gx1 : (x + (gy1 - y));
+        while (x < x_lim && A[x] == B[y]) {
+          const IdMeta* nm = &meta[A[x]];
+          if (META_A_UNIQUE(nm) && (int32_t)nm->b_pos == y + 1) {
+            lx = x; ly = y; w++;
+          }
+          x++; y++;
+        }
+        runs[num_runs].first_x = fx; runs[num_runs].first_y = fy;
+        runs[num_runs].last_x  = lx; runs[num_runs].last_y  = ly;
+        runs[num_runs].w = w;
+        num_runs++;
+        continue;
+      }
+    }
+    x++;
+  }
+  if (num_runs == 0) {
+    return solve_gap_myers_core(gx0, gy0, gx1, gy1, changes, cnt, heap_off);
+  }
+
+  int32_t flen = 0;
+  for (int32_t r = 0; r < num_runs; r++) {
+    int32_t fy = runs[r].first_y, ly = runs[r].last_y, rw = runs[r].w;
+    if (flen == 0) {
+      front[0].end_y = ly; front[0].total_w = rw; front[0].run_idx = r;
+      parent[r] = -1; flen = 1; continue;
+    }
+    if (__builtin_expect(fy > front[flen - 1].end_y, 1)) {
+      front[flen].end_y = ly; front[flen].total_w = front[flen - 1].total_w + rw;
+      front[flen].run_idx = r; parent[r] = front[flen - 1].run_idx; flen++; continue;
+    }
+    int32_t lo = 0, hi = flen;
+    while (lo < hi) {
+      int32_t mid = (lo + hi) >> 1;
+      if (front[mid].end_y < fy) lo = mid + 1; else hi = mid;
+    }
+    int32_t pred = lo - 1;
+    int32_t new_w = (pred >= 0 ? front[pred].total_w : 0) + rw;
+    parent[r] = (pred >= 0 ? front[pred].run_idx : -1);
+    int32_t keep = lo;
+    while (keep < flen && front[keep].total_w <= new_w) keep++;
+    int32_t tail_cnt = flen - keep;
+    if (keep == lo) { __builtin_memmove(&front[lo + 1], &front[lo], (uint32_t)tail_cnt * sizeof(Pareto)); flen++; }
+    else if (keep > lo + 1) { __builtin_memmove(&front[lo + 1], &front[keep], (uint32_t)tail_cnt * sizeof(Pareto)); flen = lo + 1 + tail_cnt; }
+    front[lo].end_y = ly; front[lo].total_w = new_w; front[lo].run_idx = r;
+  }
+
+  int32_t K = 0;
+  for (int32_t cur = front[flen - 1].run_idx; cur != -1; cur = parent[cur]) chain[K++] = cur;
+  for (int32_t i = 0, j = K - 1; i < j; i++, j--) { int32_t t = chain[i]; chain[i] = chain[j]; chain[j] = t; }
+
+  E_run[0] = 0; pref_min[0] = 0;
+  for (int32_t i = 0; i <= K; i++) {
+    int32_t lx0 = (i == 0) ? gx0 : (runs[chain[i - 1]].last_x + 1);
+    int32_t ly0 = (i == 0) ? gy0 : (runs[chain[i - 1]].last_y + 1);
+    int32_t lx1 = (i == K) ? gx1 : runs[chain[i]].first_x;
+    int32_t ly1 = (i == K) ? gy1 : runs[chain[i]].first_y;
+    while (lx0 < lx1 && ly0 < ly1 && A[lx0] == B[ly0]) { lx0++; ly0++; }
+    while (lx0 < lx1 && ly0 < ly1 && A[lx1 - 1] == B[ly1 - 1]) { lx1--; ly1--; }
+
+    int32_t eff_g = 0;
+    for (int32_t ax = lx0; ax < lx1; ax++) {
+      const IdMeta* m = &meta[A[ax]];
+      if (META_B_UNSEEN(m)) continue;
+      if (META_B_UNIQUE(m)) {
+        int32_t y = (int32_t)m->b_pos - 1;
+        if (y < gy0 || y >= gy1) continue;
+      }
+      eff_g++;
+    }
+    for (int32_t by = ly0; by < ly1; by++) {
+      Lid id = B[by];
+      if (id == 0u) continue;
+      const IdMeta* m = &meta[id];
+      if (META_A_UNIQUE(m)) {
+        int32_t ax = (int32_t)m->a_pos;
+        if (ax < gx0 || ax >= gx1) continue;
+      }
+      eff_g++;
+    }
+
+    B_run[i + 1] = E_run[i] + eff_g;
+    if (i < K) {
+      int32_t e = B_run[i + 1] - 2 * runs[chain[i]].w;
+      E_run[i + 1] = e;
+      int32_t pm = pref_min[i];
+      pref_min[i + 1] = e < pm ? e : pm;
+    }
+  }
+  suff_max[K + 1] = B_run[K + 1];
+  for (int32_t i = K; i >= 1; i--) {
+    int32_t b = B_run[i], sm = suff_max[i + 1];
+    suff_max[i] = b > sm ? b : sm;
+  }
+
+  int32_t prev_x = gx0, prev_y = gy0;
+  for (int32_t i = 0; i < K; i++) {
+    int32_t P = pref_min[i], S = suff_max[i + 2];
+    if (P <= S) continue;
+    URun* rn = &runs[chain[i]];
+    int32_t Bin = B_run[i + 1], w = rn->w;
+    int32_t t_min = ((Bin - P) >> 1) + 1; if (t_min < 1) t_min = 1;
+    int32_t t_max = (Bin - S + 1) >> 1;   if (t_max > w) t_max = w;
+    if (t_min > t_max) continue;
+
+    int32_t cx1, cy1, cx2, cy2;
+    if (t_min == 1) { cx1 = rn->first_x; cy1 = rn->first_y; }
+    else {
+      int32_t cur_x = rn->first_x, cur_y = rn->first_y, seen = 1;
+      while (seen < t_min) {
+        cur_x++; cur_y++;
+        const IdMeta* um = &meta[A[cur_x]];
+        if (META_A_UNIQUE(um) && (int32_t)um->b_pos == cur_y + 1) seen++;
+      }
+      cx1 = cur_x; cy1 = cur_y;
+    }
+    if (t_max == w) { cx2 = rn->last_x; cy2 = rn->last_y; }
+    else {
+      int32_t cur_x = rn->last_x, cur_y = rn->last_y, seen = w;
+      while (seen > t_max) {
+        cur_x--; cur_y--;
+        const IdMeta* um = &meta[A[cur_x]];
+        if (META_A_UNIQUE(um) && (int32_t)um->b_pos == cur_y + 1) seen--;
+      }
+      cx2 = cur_x; cy2 = cur_y;
+    }
+
+    if (prev_x == cx1) {
+      if (prev_y < cy1) cnt = emit_change(changes, cnt, prev_x, prev_y, 0, cy1 - prev_y);
+    } else if (prev_y == cy1) {
+      cnt = emit_change(changes, cnt, prev_x, prev_y, cx1 - prev_x, 0);
+    } else {
+      cnt = solve_gap_myers_core(prev_x, prev_y, cx1, cy1, changes, cnt, sub_off);
+      if (cnt < 0) return -1;
+    }
+    prev_x = cx2 + 1;
+    prev_y = cy2 + 1;
+  }
+
+  if (prev_x == gx1) {
+    if (prev_y < gy1) cnt = emit_change(changes, cnt, prev_x, prev_y, 0, gy1 - prev_y);
+    return cnt;
+  }
+  if (prev_y == gy1) {
+    return emit_change(changes, cnt, prev_x, prev_y, gx1 - prev_x, 0);
+  }
+  return solve_gap_myers_core(prev_x, prev_y, gx1, gy1, changes, cnt, (prev_x == gx0 && prev_y == gy0) ? heap_off : sub_off);
+}
+
+static inline int32_t solve_gap_myers(int32_t gx0, int32_t gy0, int32_t gx1, int32_t gy1,
+                                      Change* changes, int32_t cnt, uint32_t myers_heap_off) {
+  if (__builtin_expect((gx1 - gx0) >= 8 && (gy1 - gy0) >= 8, 0)) {
+    return solve_big_gap_kadane(gx0, gy0, gx1, gy1, changes, cnt, myers_heap_off);
+  }
+  return solve_gap_myers_core(gx0, gy0, gx1, gy1, changes, cnt, myers_heap_off);
+}
+
+// ---------- Core Diff + Unmatchable-Cancelled Kadane-Phi ----------
+
+static __attribute__((noinline)) int diff_and_emit(uint32_t n, uint32_t m, int old_bare, int new_bare) {
   const Lid* A = g_a_id;
   const Lid* B = g_b_id;
   const IdMeta* meta = g_meta;
@@ -716,7 +1076,7 @@ static int diff_and_emit(uint32_t n, uint32_t m, int old_bare, int new_bare) {
     return ST_OK;
   }
 
-  // Reuse dead g_ht (256 KiB warm L2 memory!) as arena! Only grow if actual num_runs exceeds available arena!
+  // Reuse dead g_ht (128 KiB warm L2 memory!) as arena; only grow if actual num_runs exceeds available arena.
   uint32_t arena_off = (uint32_t)((uint8_t*)g_ht - g_heap);
   uint32_t runs_off = arena_off;
   uint32_t avail_bytes = g_mem_bytes - (g_heap_addr + runs_off);
@@ -730,6 +1090,26 @@ static int diff_and_emit(uint32_t n, uint32_t m, int old_bare, int new_bare) {
   int32_t num_runs = 0;
   uint32_t x = prefix;
   while (x < a_end) {
+#ifdef JSON_ONLY
+    uint32_t ab = meta_ab32(&meta[A[x]]);
+    uint32_t bp1 = (ab >> 16) - 1u;
+    if ((ab & 0xFFFFu) != POS_DUP && (uint16_t)bp1 < (POS_DUP - 1u)) {
+      uint32_t y = bp1;
+      int32_t fx = (int32_t)x, fy = (int32_t)y;
+      int32_t lx = fx, ly = fy;
+      int32_t w = 1;
+      x++; y++;
+      uint32_t x_lim = (a_end - x < b_end - y) ? a_end : (x + (b_end - y));
+      uint32_t exp_ab = x | ((y + 1u) << 16);
+      while (x < x_lim && A[x] == B[y]) {
+        if (meta_ab32(&meta[A[x]]) == exp_ab) {
+          lx = (int32_t)x;
+          ly = (int32_t)y;
+          w++;
+        }
+        x++; y++; exp_ab += 0x00010001u;
+      }
+#else
     const IdMeta* mm = &meta[A[x]];
     if (META_A_UNIQUE(mm) && META_B_UNIQUE(mm)) {
       uint32_t y = (uint32_t)(mm->b_pos - 1);
@@ -737,7 +1117,8 @@ static int diff_and_emit(uint32_t n, uint32_t m, int old_bare, int new_bare) {
       int32_t lx = fx, ly = fy;
       int32_t w = 1;
       x++; y++;
-      while (x < a_end && y < b_end && A[x] == B[y]) {
+      uint32_t x_lim = (a_end - x < b_end - y) ? a_end : (x + (b_end - y));
+      while (x < x_lim && A[x] == B[y]) {
         const IdMeta* nm = &meta[A[x]];
         if (META_A_UNIQUE(nm) && (uint32_t)nm->b_pos == y + 1u) {
           lx = (int32_t)x;
@@ -746,6 +1127,7 @@ static int diff_and_emit(uint32_t n, uint32_t m, int old_bare, int new_bare) {
         }
         x++; y++;
       }
+#endif
       if (__builtin_expect(num_runs >= runs_cap, 0)) {
         if (!ensure_heap(runs_off + (uint32_t)(num_runs + 4096) * (uint32_t)sizeof(URun))) return ST_ERR;
         runs_cap = (int32_t)((g_mem_bytes - (g_heap_addr + runs_off)) / (uint32_t)sizeof(URun));
@@ -848,18 +1230,14 @@ static int diff_and_emit(uint32_t n, uint32_t m, int old_bare, int new_bare) {
       int32_t gy1 = (i == K) ? (int32_t)b_end  : runs[chain[i]].first_y;
       while (gx0 < gx1 && gy0 < gy1 && A[gx0] == B[gy0]) { gx0++; gy0++; }
       while (gx0 < gx1 && gy0 < gy1 && A[gx1 - 1] == B[gy1 - 1]) { gx1--; gy1--; }
-      int32_t g_r = (gx1 - gx0) + (gy1 - gy0);
-      sum_g += (uint32_t)g_r;
+      sum_g += (uint32_t)((gx1 - gx0) + (gy1 - gy0));
 
-      // Exact Unmatchable Cancellation:
-      // Any line in A[gx0..gx1) with b_pos==0 (absent from all of B) or in B[gy0..gy1) with B[y]==0 (absent from all of A)
-      // MUST be deleted/inserted by EVERY edit path P, so it cancels out of d_Q - d_P!
       int32_t eff_g = 0;
       for (int32_t ax = gx0; ax < gx1; ax++) {
-        if (!META_B_UNSEEN(&meta[A[ax]])) eff_g++;
+        eff_g += (meta[A[ax]].b_pos != 0);
       }
       for (int32_t by = gy0; by < gy1; by++) {
-        if (B[by] != 0u) eff_g++;
+        eff_g += (B[by] != 0u);
       }
 
       B_run[i + 1] = E_run[i] + eff_g;
@@ -888,8 +1266,8 @@ static int diff_and_emit(uint32_t n, uint32_t m, int old_bare, int new_bare) {
   int32_t num_changes = 0;
 
   if (K == 0) {
-    if (!solve_gap_myers((int32_t)prefix, (int32_t)prefix, (int32_t)a_end, (int32_t)b_end, changes, &num_changes, myers_off))
-      return ST_ERR;
+    num_changes = solve_gap_myers((int32_t)prefix, (int32_t)prefix, (int32_t)a_end, (int32_t)b_end, changes, num_changes, myers_off);
+    if (num_changes < 0) return ST_ERR;
   } else {
     int32_t prev_x = (int32_t)prefix;
     int32_t prev_y = (int32_t)prefix;
@@ -912,159 +1290,121 @@ static int diff_and_emit(uint32_t n, uint32_t m, int old_bare, int new_bare) {
         cx1 = rn->first_x; cy1 = rn->first_y;
       } else {
         int32_t cur_x = rn->first_x, cur_y = rn->first_y, seen = 1;
+#ifdef JSON_ONLY
+        uint32_t exp_ab = (uint32_t)cur_x | ((uint32_t)(cur_y + 1) << 16);
+        while (seen < t_min) {
+          cur_x++; cur_y++; exp_ab += 0x00010001u;
+          if (meta_ab32(&meta[A[cur_x]]) == exp_ab) seen++;
+        }
+#else
         while (seen < t_min) {
           cur_x++; cur_y++;
           const IdMeta* um = &meta[A[cur_x]];
           if (META_A_UNIQUE(um) && (uint32_t)um->b_pos == (uint32_t)(cur_y + 1)) seen++;
         }
+#endif
         cx1 = cur_x; cy1 = cur_y;
       }
       if (t_max == w) {
         cx2 = rn->last_x; cy2 = rn->last_y;
       } else {
         int32_t cur_x = rn->last_x, cur_y = rn->last_y, seen = w;
+#ifdef JSON_ONLY
+        uint32_t exp_ab = (uint32_t)cur_x | ((uint32_t)(cur_y + 1) << 16);
+        while (seen > t_max) {
+          cur_x--; cur_y--; exp_ab -= 0x00010001u;
+          if (meta_ab32(&meta[A[cur_x]]) == exp_ab) seen--;
+        }
+#else
         while (seen > t_max) {
           cur_x--; cur_y--;
           const IdMeta* um = &meta[A[cur_x]];
           if (META_A_UNIQUE(um) && (uint32_t)um->b_pos == (uint32_t)(cur_y + 1)) seen--;
         }
+#endif
         cx2 = cur_x; cy2 = cur_y;
       }
 
-      if (!solve_gap_myers(prev_x, prev_y, cx1, cy1, changes, &num_changes, myers_off))
-        return ST_ERR;
+      if (prev_x == cx1) {
+        if (prev_y < cy1) num_changes = emit_change(changes, num_changes, prev_x, prev_y, 0, cy1 - prev_y);
+      } else if (prev_y == cy1) {
+        num_changes = emit_change(changes, num_changes, prev_x, prev_y, cx1 - prev_x, 0);
+      } else {
+        num_changes = solve_gap_myers(prev_x, prev_y, cx1, cy1, changes, num_changes, myers_off);
+        if (num_changes < 0) return ST_ERR;
+      }
       prev_x = cx2 + 1;
       prev_y = cy2 + 1;
     }
 
-    if (!solve_gap_myers(prev_x, prev_y, (int32_t)a_end, (int32_t)b_end, changes, &num_changes, myers_off))
-      return ST_ERR;
-  }
-
-  uint32_t total_del = 0, total_ins = 0, num_hunks = 0;
-  for (int32_t i = 0; i < num_changes; i++) {
-    total_del += (uint32_t)changes[i].dels;
-    total_ins += (uint32_t)changes[i].ins;
-    if (i == 0 || changes[i].o - (changes[i - 1].o + changes[i - 1].dels) > 6) num_hunks++;
-  }
-
-  if (g_out_pos + 128u > OUT_CAP) out_flush_now();
-  uint8_t* dst = g_out_buf + g_out_pos;
-  __builtin_memcpy(dst, "makefun-diff/1 old=", 19); dst += 19;
-  dst = put_u32(dst, n);
-  __builtin_memcpy(dst, " new=", 5); dst += 5;
-  dst = put_u32(dst, m);
-  __builtin_memcpy(dst, " hunks=", 7); dst += 7;
-  dst = put_u32(dst, num_hunks);
-  __builtin_memcpy(dst, " deleted=", 9); dst += 9;
-  dst = put_u32(dst, total_del);
-  __builtin_memcpy(dst, " inserted=", 10); dst += 10;
-  dst = put_u32(dst, total_ins);
-  if (IS_JSON) { *dst++ = '\\'; *dst++ = 'n'; } else *dst++ = '\n';
-
-  const uint32_t* a_off = g_a_off;
-  const uint32_t* b_off = g_b_off;
-  const uint8_t* in_buf = g_in_buf;
-  uint8_t* const out_base = g_out_buf;
-
-  int32_t i = 0;
-  while (i < num_changes) {
-    int32_t h_end = i + 1;
-    while (h_end < num_changes &&
-           changes[h_end].o - (changes[h_end - 1].o + changes[h_end - 1].dels) <= 6) {
-      h_end++;
-    }
-    const Change* first = &changes[i];
-    const Change* last  = &changes[h_end - 1];
-    int32_t old_start = first->o > 3 ? (first->o - 3) : 0;
-    int32_t new_start = first->p - (first->o - old_start);
-    int32_t tail_avail = (int32_t)n - (last->o + last->dels);
-    int32_t after = tail_avail < 3 ? tail_avail : 3;
-    int32_t old_end = last->o + last->dels + after;
-    int32_t new_end = last->p + last->ins + after;
-
-    uint32_t old_bytes = a_off[old_end] - a_off[old_start];
-    uint32_t new_bytes = b_off[new_end] - b_off[new_start];
-    uint32_t hunk_max = 96u + old_bytes + new_bytes + (uint32_t)((old_end - old_start) + (new_end - new_start)) * 2u;
-    int has_bare = (old_bare && (uint32_t)old_end == n) || (new_bare && (uint32_t)new_end == m);
-
-    uint32_t cur_pos = (uint32_t)(dst - out_base);
-    if (__builtin_expect(cur_pos + hunk_max <= OUT_CAP && !has_bare, 1)) {
-      *dst++ = '@'; *dst++ = ' ';
-      dst = put_u32(dst, (uint32_t)(old_start + 1)); *dst++ = ' ';
-      dst = put_u32(dst, (uint32_t)(old_end - old_start)); *dst++ = ' ';
-      dst = put_u32(dst, (uint32_t)(new_start + 1)); *dst++ = ' ';
-      dst = put_u32(dst, (uint32_t)(new_end - new_start));
-      if (IS_JSON) { *dst++ = '\\'; *dst++ = 'n'; } else *dst++ = '\n';
-
-      int32_t at = old_start;
-      for (int32_t ci = i; ci < h_end; ci++) {
-        const Change* c = &changes[ci];
-        if (at < c->o) dst = put_line_range(dst, a_off, in_buf, at, c->o, '=');
-        if (c->dels > 0) dst = put_line_range(dst, a_off, in_buf, c->o, c->o + c->dels, '-');
-        if (c->ins > 0) dst = put_line_range(dst, b_off, in_buf, c->p, c->p + c->ins, '+');
-        at = c->o + c->dels;
-      }
-      if (at < old_end) dst = put_line_range(dst, a_off, in_buf, at, old_end, '=');
+    if (prev_x == (int32_t)a_end) {
+      if (prev_y < (int32_t)b_end) num_changes = emit_change(changes, num_changes, prev_x, prev_y, 0, (int32_t)b_end - prev_y);
+    } else if (prev_y == (int32_t)b_end) {
+      num_changes = emit_change(changes, num_changes, prev_x, prev_y, (int32_t)a_end - prev_x, 0);
     } else {
-      g_out_pos = cur_pos;
-      emit_hunk_slow(changes, i, h_end, old_start, old_end, new_start, new_end, n, m, old_bare, new_bare);
-      dst = out_base + g_out_pos;
+      num_changes = solve_gap_myers(prev_x, prev_y, (int32_t)a_end, (int32_t)b_end, changes, num_changes, myers_off);
+      if (num_changes < 0) return ST_ERR;
     }
-
-    if ((uint32_t)(dst - out_base) >= OUT_FLUSH) {
-      g_out_pos = (uint32_t)(dst - out_base);
-      out_flush_now();
-      dst = out_base;
-    }
-    i = h_end;
   }
 
-  g_out_pos = (uint32_t)(dst - out_base);
+  emit_hunks(changes, num_changes, n, m, old_bare, new_bare);
   return ST_OK;
 }
 
 #ifdef JSON_ONLY
 // ---------- JSON Streaming Mode (d.wasm) ----------
 
-static int scan_a_json(uint32_t pos, uint32_t buf_end, uint32_t* out_end, uint32_t* out_n, int* out_bare, uint32_t* p_distinct) {
+static __attribute__((noinline)) int scan_a_json(uint32_t pos, uint32_t buf_end, uint32_t* out_end, uint32_t* out_n, int* out_bare) {
+  if (__builtin_expect(buf_end >= (1u << 22), 0)) return ST_FALLBACK_JSON;
   uint32_t n = 0;
+  uint32_t distinct = 0;
   uint32_t line_start = pos;
   const uint8_t* buf = g_in_buf;
   const v128_t v_quote = wasm_i8x16_splat('"');
   const v128_t v_bs    = wasm_i8x16_splat('\\');
-  uint32_t ht_limit = (g_ht_cap * 3u) >> 2;
   uint32_t* a_off = g_a_off;
   Lid*      a_id  = g_a_id;
+  uint16_t* ht    = g_ht;
+  IdMeta*   meta  = g_meta;
   uint32_t line_cap = g_line_cap;
 
   for (;;) {
-    while (pos + 32u <= buf_end) {
+    // 64B SIMD128 bitmask-draining loop: pos + 67 <= buf_end guarantees cur + 3 < buf_end!
+    while (pos + 67u <= buf_end) {
       v128_t v0 = wasm_v128_load(buf + pos);
       v128_t v1 = wasm_v128_load(buf + pos + 16);
-      uint32_t m0 = (uint32_t)wasm_i8x16_bitmask(wasm_v128_or(wasm_i8x16_eq(v0, v_quote), wasm_i8x16_eq(v0, v_bs)));
-      uint32_t m1 = (uint32_t)wasm_i8x16_bitmask(wasm_v128_or(wasm_i8x16_eq(v1, v_quote), wasm_i8x16_eq(v1, v_bs)));
-      uint32_t mask = m0 | (m1 << 16);
-      if (mask == 0u) { pos += 32u; continue; }
+      v128_t v2 = wasm_v128_load(buf + pos + 32);
+      v128_t v3 = wasm_v128_load(buf + pos + 48);
+      v128_t e0 = wasm_v128_or(wasm_i8x16_eq(v0, v_quote), wasm_i8x16_eq(v0, v_bs));
+      v128_t e1 = wasm_v128_or(wasm_i8x16_eq(v1, v_quote), wasm_i8x16_eq(v1, v_bs));
+      v128_t e2 = wasm_v128_or(wasm_i8x16_eq(v2, v_quote), wasm_i8x16_eq(v2, v_bs));
+      v128_t e3 = wasm_v128_or(wasm_i8x16_eq(v3, v_quote), wasm_i8x16_eq(v3, v_bs));
+      if (!wasm_v128_any_true(wasm_v128_or(wasm_v128_or(e0, e1), wasm_v128_or(e2, e3)))) { pos += 64u; continue; }
+      uint64_t mask = (uint64_t)(uint32_t)wasm_i8x16_bitmask(e0)
+                    | ((uint64_t)(uint32_t)wasm_i8x16_bitmask(e1) << 16)
+                    | ((uint64_t)(uint32_t)wasm_i8x16_bitmask(e2) << 32)
+                    | ((uint64_t)(uint32_t)wasm_i8x16_bitmask(e3) << 48);
 
       uint32_t chunk_base = pos;
       uint32_t skip_until = 0u;
-      while (mask != 0u) {
-        uint32_t bit = (uint32_t)__builtin_ctz(mask);
-        mask &= mask - 1u;
+      while (mask != 0ULL) {
+        uint32_t bit = (uint32_t)__builtin_ctzll(mask);
+        mask &= mask - 1ULL;
         if (bit < skip_until) continue;
         uint32_t cur = chunk_base + bit;
-        if (buf[cur] == '\\') {
-          if (cur + 1u >= buf_end) return ST_NEED_MORE;
+        if (__builtin_expect(buf[cur] == '\\', 1)) {
           uint8_t esc = buf[cur + 1u];
-          uint32_t lend = 0u;
-          if (__builtin_expect(esc == 'n', 1)) {
+          uint32_t lend;
+          if (esc == 'n') {
             lend = cur + 2u;
             skip_until = bit + 2u;
           } else if (esc == 'r') {
-            if (cur + 3u < buf_end && buf[cur + 2u] == '\\' && buf[cur + 3u] == 'n') {
+            uint32_t w;
+            __builtin_memcpy(&w, buf + cur, 4);
+            if (__builtin_expect(w == 0x6E5C725Cu, 1)) {
               lend = cur + 4u;
               skip_until = bit + 4u;
+              if (bit < 62u) mask &= ~(1ULL << (bit + 2u));
             } else {
               skip_until = bit + 2u;
               continue;
@@ -1076,12 +1416,31 @@ static int scan_a_json(uint32_t pos, uint32_t buf_end, uint32_t* out_end, uint32
             return ST_FALLBACK_JSON;
           }
           uint32_t llen = lend - line_start;
-          // Guard compact 8B IdMeta limits: rel_off < 4 MiB, len < 1023, n < line_cap (< 65534), distinct < ht_limit
-          if (__builtin_expect(n >= line_cap || *p_distinct >= ht_limit || llen >= 1023u || line_start >= (1u << 22), 0)) {
+          if (__builtin_expect(n >= line_cap || llen >= 1023u, 0)) {
             return ST_FALLBACK_JSON;
           }
           a_off[n] = line_start;
-          a_id[n] = (Lid)ht_intern_a_inline(n, line_start, llen, p_distinct);
+          const uint8_t* ptr = buf + line_start;
+          uint32_t slot = hash_o1(ptr, llen) & JSON_HT_MASK;
+          for (;;) {
+            uint32_t id = ht[slot];
+            if (id == 0u) {
+              id = ++distinct;
+              ht[slot] = (uint16_t)id;
+              uint64_t packed = (uint64_t)((line_start << 10) | llen) | ((uint64_t)(uint16_t)n << 32);
+              __builtin_memcpy(&meta[id], &packed, 8);
+              a_id[n] = (Lid)id;
+              break;
+            }
+            IdMeta* m = &meta[id];
+            uint32_t ol = m->off_len;
+            if ((ol & 1023u) == llen && bytes_eq(buf + (ol >> 10), ptr, llen)) {
+              m->a_pos = POS_DUP;
+              a_id[n] = (Lid)id;
+              break;
+            }
+            slot = (slot + 1u) & JSON_HT_MASK;
+          }
           n++;
           line_start = lend;
         } else {
@@ -1089,7 +1448,7 @@ static int scan_a_json(uint32_t pos, uint32_t buf_end, uint32_t* out_end, uint32
           goto finish_a;
         }
       }
-      pos = chunk_base + (skip_until > 32u ? skip_until : 32u);
+      pos = chunk_base + (skip_until > 64u ? skip_until : 64u);
     }
 
     while (pos < buf_end) {
@@ -1100,11 +1459,13 @@ static int scan_a_json(uint32_t pos, uint32_t buf_end, uint32_t* out_end, uint32
         if (esc == 'n') {
           pos += 2u;
           uint32_t llen = pos - line_start;
-          if (__builtin_expect(n >= line_cap || *p_distinct >= ht_limit || llen >= 1023u || line_start >= (1u << 22), 0)) {
+          if (__builtin_expect(n >= line_cap || llen >= 1023u, 0)) {
             return ST_FALLBACK_JSON;
           }
           a_off[n] = line_start;
-          a_id[n] = (Lid)ht_intern_a(n, line_start, llen, p_distinct);
+          g_distinct = distinct;
+          a_id[n] = (Lid)ht_intern_a_cold(n, line_start, llen);
+          distinct = g_distinct;
           n++;
           line_start = pos;
         } else if (esc == 'r' || esc == 't' || esc == 'b' || esc == 'f' || esc == '"' || esc == '\\') {
@@ -1124,11 +1485,12 @@ static int scan_a_json(uint32_t pos, uint32_t buf_end, uint32_t* out_end, uint32
 finish_a:
   if (pos > line_start) {
     uint32_t llen = pos - line_start;
-    if (__builtin_expect(n >= line_cap || *p_distinct >= ht_limit || llen >= 1023u || line_start >= (1u << 22), 0)) {
+    if (__builtin_expect(n >= line_cap || llen >= 1023u, 0)) {
       return ST_FALLBACK_JSON;
     }
     a_off[n] = line_start;
-    a_id[n] = (Lid)ht_intern_a(n, line_start, llen, p_distinct);
+    g_distinct = distinct;
+    a_id[n] = (Lid)ht_intern_a_cold(n, line_start, llen);
     n++;
     *out_bare = 1;
   } else {
@@ -1140,8 +1502,14 @@ finish_a:
   return ST_OK;
 }
 
-static int scan_b_json_synced(uint32_t pos, uint32_t buf_end, uint32_t a_str_end, uint32_t n, int old_bare,
-                              uint32_t* out_end, uint32_t* out_m, int* out_bare) {
+static inline uint64_t load_u64(const uint8_t* p) {
+  uint64_t v;
+  __builtin_memcpy(&v, p, 8);
+  return v;
+}
+
+static __attribute__((noinline)) int scan_b_json_synced(uint32_t pos, uint32_t buf_end, uint32_t a_str_end, uint32_t n, int old_bare,
+                                                        uint32_t* out_end, uint32_t* out_m, int* out_bare) {
   uint32_t m = 0;
   uint32_t a_cur = 0;
   const uint8_t* buf = g_in_buf;
@@ -1163,16 +1531,17 @@ static int scan_b_json_synced(uint32_t pos, uint32_t buf_end, uint32_t a_str_end
       return ST_OK;
     }
 
-    if (a_cur < n) {
+    if (a_cur < n && pos + 8u <= buf_end) {
+      uint64_t b8 = load_u64(buf + pos);
       uint32_t a_off = a_off_arr[a_cur];
-      if (buf[pos] != buf[a_off]) {
-        if (a_cur + 1u < n && buf[pos] == buf[a_off_arr[a_cur + 1u]]) {
+      if (b8 != load_u64(buf + a_off)) {
+        if (a_cur + 1u < n && b8 == load_u64(buf + a_off_arr[a_cur + 1u])) {
           a_cur++; a_off = a_off_arr[a_cur];
-        } else if (a_cur + 2u < n && buf[pos] == buf[a_off_arr[a_cur + 2u]]) {
+        } else if (a_cur + 2u < n && b8 == load_u64(buf + a_off_arr[a_cur + 2u])) {
           a_cur += 2u; a_off = a_off_arr[a_cur];
         }
       }
-      if (buf[pos] == buf[a_off]) {
+      if (b8 == load_u64(buf + a_off)) {
         uint32_t a_rem = a_str_end - a_off;
         uint32_t b_rem = buf_end - pos;
         uint32_t lim = a_rem < b_rem ? a_rem : b_rem;
@@ -1180,19 +1549,28 @@ static int scan_b_json_synced(uint32_t pos, uint32_t buf_end, uint32_t a_str_end
         uint32_t a_match_end = a_off + mlen;
         uint32_t delta = pos - a_off;
 
-        while (a_cur < n_full && a_off_arr[a_cur + 1u] <= a_match_end) {
-          if (__builtin_expect(m >= line_cap, 0)) return ST_FALLBACK_JSON;
+        uint32_t m_rem = line_cap - m;
+        uint32_t a_lim = a_cur + m_rem;
+        if (a_lim > n_full) a_lim = n_full;
+        uint32_t cur_a = a_off;
+        while (a_cur < a_lim) {
+          uint32_t nxt_a = a_off_arr[a_cur + 1u];
+          if (nxt_a > a_match_end) break;
           Lid id = a_id_arr[a_cur];
-          b_off_arr[m] = delta + a_off_arr[a_cur];
+          b_off_arr[m] = delta + cur_a;
           b_id_arr[m] = id;
           META_B_RECORD(&meta[id], m + 1u);
           m++;
           a_cur++;
+          cur_a = nxt_a;
         }
-        pos = delta + a_off_arr[a_cur];
+        if (__builtin_expect(m >= line_cap && a_cur < n_full && a_off_arr[a_cur + 1u] <= a_match_end, 0)) {
+          return ST_FALLBACK_JSON;
+        }
+        pos = delta + cur_a;
 
         if (old_bare && a_cur == n - 1u && a_off_arr[n] <= a_match_end) {
-          uint32_t llen = a_off_arr[n] - a_off_arr[a_cur];
+          uint32_t llen = a_off_arr[n] - cur_a;
           if (pos + llen >= buf_end) return ST_NEED_MORE;
           if (buf[pos + llen] == '"') {
             if (__builtin_expect(m >= line_cap, 0)) return ST_FALLBACK_JSON;
@@ -1237,7 +1615,7 @@ static int scan_b_json_synced(uint32_t pos, uint32_t buf_end, uint32_t a_str_end
       if (buf[pos] == '\\') {
         if (pos + 1u >= buf_end) return ST_NEED_MORE;
         uint8_t esc = buf[pos + 1u];
-        if (__builtin_expect(esc == 'n', 1)) {
+        if (esc == 'n') {
           pos += 2u;
         emit_b_line:
           if (__builtin_expect(m >= line_cap, 0)) return ST_FALLBACK_JSON;
@@ -1259,9 +1637,13 @@ static int scan_b_json_synced(uint32_t pos, uint32_t buf_end, uint32_t a_str_end
           break;
         }
         if (esc == 'r') {
-          if (pos + 3u < buf_end && buf[pos + 2u] == '\\' && buf[pos + 3u] == 'n') {
-            pos += 4u;
-            goto emit_b_line;
+          if (pos + 3u < buf_end) {
+            uint32_t w;
+            __builtin_memcpy(&w, buf + pos, 4);
+            if (w == 0x6E5C725Cu) {
+              pos += 4u;
+              goto emit_b_line;
+            }
           }
           pos += 2u;
           continue;
@@ -1286,7 +1668,7 @@ static int scan_b_json_synced(uint32_t pos, uint32_t buf_end, uint32_t a_str_end
   }
 }
 
-static inline uint32_t skip_ws(uint32_t p, uint32_t end) {
+static __attribute__((noinline, minsize)) uint32_t skip_ws(uint32_t p, uint32_t end) {
   const uint8_t* buf = g_in_buf;
   while (p < end) {
     uint8_t c = buf[p];
@@ -1296,7 +1678,7 @@ static inline uint32_t skip_ws(uint32_t p, uint32_t end) {
   return p;
 }
 
-static __attribute__((noinline)) uint32_t skip_json_string(uint32_t p, uint32_t end) {
+static __attribute__((noinline, minsize)) uint32_t skip_json_string(uint32_t p, uint32_t end) {
   const uint8_t* buf = g_in_buf;
   if (p >= end || buf[p] != '"') return 0xFFFFFFFFu;
   p++;
@@ -1325,7 +1707,7 @@ static __attribute__((noinline)) uint32_t skip_json_string(uint32_t p, uint32_t 
   }
 }
 
-static __attribute__((noinline, cold)) uint32_t skip_json_value(uint32_t p, uint32_t end) {
+static __attribute__((noinline, cold, minsize)) uint32_t skip_json_value(uint32_t p, uint32_t end) {
   const uint8_t* buf = g_in_buf;
   p = skip_ws(p, end);
   if (p >= end) return 0xFFFFFFFFu;
@@ -1353,12 +1735,13 @@ static __attribute__((noinline, cold)) uint32_t skip_json_value(uint32_t p, uint
   return p < end ? p : 0xFFFFFFFFu;
 }
 
-__attribute__((export_name("process_next_case")))
+__attribute__((export_name("process_next_case"), minsize))
 int32_t process_next_case(uint32_t pos_abs, uint32_t end_abs) {
   uint32_t in_addr = (uint32_t)(uintptr_t)g_in_buf;
   uint32_t pos = pos_abs - in_addr;
   uint32_t buf_end = end_abs - in_addr;
   const uint8_t* buf = g_in_buf;
+  g_case_idx = g_ctrl[6];
 
   uint32_t p = skip_ws(pos, buf_end);
   if (p >= buf_end) return ST_NEED_MORE;
@@ -1371,14 +1754,16 @@ int32_t process_next_case(uint32_t pos_abs, uint32_t end_abs) {
       if (g_out_pos + 4u > OUT_CAP) out_flush_now();
       g_out_buf[g_out_pos++] = '[';
       g_out_buf[g_out_pos++] = ']';
-      g_next_pos = in_addr + p + 1u;
+      g_ctrl[2] = g_out_pos;
+      g_ctrl[3] = in_addr + p + 1u;
       return ST_DONE;
     }
   } else {
     if (buf[p] == ']') {
       if (g_out_pos + 2u > OUT_CAP) out_flush_now();
       g_out_buf[g_out_pos++] = ']';
-      g_next_pos = in_addr + p + 1u;
+      g_ctrl[2] = g_out_pos;
+      g_ctrl[3] = in_addr + p + 1u;
       return ST_DONE;
     }
     if (buf[p] != ',') return ST_ERR;
@@ -1424,12 +1809,11 @@ int32_t process_next_case(uint32_t pos_abs, uint32_t end_abs) {
 
   uint32_t old_str_start = 0, old_str_end = 0;
   uint32_t new_str_start = 0, new_str_end = 0;
-  uint32_t n = 0, m = 0, distinct = 0;
+  uint32_t n = 0, m = 0;
   int old_bare = 0, new_bare = 0;
   int scanned_old = 0, scanned_new = 0;
 
-  g_distinct = 0;
-  __builtin_memset(g_ht, 0, g_ht_cap * 4u);
+  __builtin_memset(g_ht, 0, JSON_HT_CAP * 2u);
 
   for (;;) {
     if (p >= buf_end) return ST_NEED_MORE;
@@ -1448,7 +1832,7 @@ int32_t process_next_case(uint32_t pos_abs, uint32_t end_abs) {
     if (k_len == 3u && buf[k_start] == 'o' && buf[k_start + 1] == 'l' && buf[k_start + 2] == 'd') {
       if (buf[p] != '"') return ST_ERR;
       old_str_start = p + 1u;
-      int rc = scan_a_json(old_str_start, buf_end, &old_str_end, &n, &old_bare, &distinct);
+      int rc = scan_a_json(old_str_start, buf_end, &old_str_end, &n, &old_bare);
       if (rc == ST_NEED_MORE) return ST_NEED_MORE;
       if (rc == ST_FALLBACK_JSON) goto do_fallback;
       if (rc != ST_OK) return rc;
@@ -1519,7 +1903,9 @@ int32_t process_next_case(uint32_t pos_abs, uint32_t end_abs) {
   if (g_out_pos >= OUT_FLUSH) out_flush_now();
 
   g_case_idx++;
-  g_next_pos = in_addr + p;
+  g_ctrl[2] = g_out_pos;
+  g_ctrl[3] = in_addr + p;
+  g_ctrl[6] = g_case_idx;
   return ST_OK;
 
 do_fallback:
@@ -1527,9 +1913,10 @@ do_fallback:
     uint32_t obj_end = skip_json_value(case_obj_start, buf_end);
     if (obj_end == 0xFFFFFFFFu) return ST_NEED_MORE;
     out_flush_now();
-    g_fb_start = in_addr + case_obj_start;
-    g_fb_end = in_addr + obj_end;
-    g_next_pos = in_addr + obj_end;
+    g_ctrl[2] = 0;
+    g_ctrl[3] = in_addr + obj_end;
+    g_ctrl[4] = in_addr + case_obj_start;
+    g_ctrl[5] = in_addr + obj_end;
     return ST_FALLBACK_JSON;
   }
 }
