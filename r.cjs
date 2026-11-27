@@ -1,5 +1,5 @@
 'use strict';
-require('node:v8').setFlagsFromString('--no-incremental-marking --no-wasm-tier-up --no-wasm-dynamic-tiering --wasm-lazy-compilation');
+require('node:v8').setFlagsFromString('--no-incremental-marking --no-wasm-tier-up --no-wasm-dynamic-tiering --no-wasm-lazy-compilation --wasm-num-compilation-tasks=1');
 const fs = require('node:fs');
 
 const INPUT_DIR = process.env.MAKEFUN_INPUT_DIR || '/input';
@@ -10,7 +10,7 @@ const SOFT_FILL = 2621440;
 const INIT_LINE_CAP = 42000;
 const INIT_HT_CAP = 65536;
 
-const memory = new WebAssembly.Memory({ initial: 82 });
+const memory = new WebAssembly.Memory({ initial: 86 });
 let u8 = new Uint8Array(memory.buffer);
 let ctrl;
 const outFd = fs.openSync(OUTPUT_DIR + '/answers.json', 'w', 0o644);
