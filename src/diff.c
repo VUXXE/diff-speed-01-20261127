@@ -24,8 +24,13 @@ extern unsigned char __heap_base;
 #define ST_FALLBACK_JSON  3
 #define ST_ERR            -1
 
-#define OUT_CAP   524288u   // 512 KiB output buffer (+ 64B SIMD store slack; ~5 writes total)
-#define OUT_FLUSH 458752u   // Flush at 448 KiB (64 KiB headroom per hunk)
+#ifdef JSON_ONLY
+#define OUT_CAP   503000u   // ~491 KiB overlaid on dead [g_a_id..g_ht) (504 KiB warm!) -> ZERO cold output pages!
+#define OUT_FLUSH 502000u   // Flush only when full or at end-of-case (~1 write per case!)
+#else
+#define OUT_CAP   262144u
+#define OUT_FLUSH 196608u
+#endif
 
 #ifdef JSON_ONLY
 #define IS_JSON 1
@@ -236,7 +241,9 @@ uint32_t init_layout(uint32_t in_cap, uint32_t line_cap, uint32_t ht_cap, uint32
   uint32_t off = 0;
   g_ctrl = (uint32_t*)(g_heap + off); off = align16(off + 32u);
 
+#ifndef JSON_ONLY
   g_out_buf = g_heap + off; off = align16(off + OUT_CAP + 64u);
+#endif
   g_out_pos = 0;
 
   g_in_buf = g_heap + off;
@@ -251,9 +258,15 @@ uint32_t init_layout(uint32_t in_cap, uint32_t line_cap, uint32_t ht_cap, uint32
   g_line_cap = line_cap;
   g_a_off = (uint32_t*)(g_heap + off); off = align16(off + (line_cap + 1u) * 4u);
   g_b_off = (uint32_t*)(g_heap + off); off = align16(off + (line_cap + 1u) * 4u);
+  uint32_t dead_start = off;
   g_a_id  = (Lid*)(g_heap + off);      off = align16(off + line_cap * (uint32_t)sizeof(Lid));
   g_b_id  = (Lid*)(g_heap + off);      off = align16(off + line_cap * (uint32_t)sizeof(Lid));
   g_meta  = (IdMeta*)(g_heap + off);   off = align16(off + (line_cap + 1u) * (uint32_t)sizeof(IdMeta));
+#ifdef JSON_ONLY
+  // Overlay 480 KiB g_out_buf directly onto [g_a_id..g_ht): guarantees zero cold output pages!
+  if (off - dead_start < OUT_CAP + 64u) off = align16(dead_start + OUT_CAP + 64u);
+  g_out_buf = g_heap + dead_start;
+#endif
 
   g_ht_cap = ht_cap;
   g_ht     = (HtSlot*)(g_heap + off);  off = align16(off + ht_cap * (uint32_t)sizeof(HtSlot));
@@ -1204,15 +1217,25 @@ static __attribute__((noinline)) int diff_and_emit(uint32_t n, uint32_t m, int o
   uint32_t b_end = m - suffix;
 
   if (prefix == a_end && prefix == b_end) {
+#ifdef JSON_ONLY
+    g_out_pos = 0;
+    uint8_t* dst = g_out_buf;
+    *dst++ = (g_case_idx == 0 ? '[' : ',');
+    *dst++ = '"';
+#else
     if (g_out_pos + 128u > OUT_CAP) out_flush_now();
     uint8_t* dst = g_out_buf + g_out_pos;
+#endif
     __builtin_memcpy(dst, "makefun-diff/1 old=", 19); dst += 19;
     dst = put_u32(dst, n);
     __builtin_memcpy(dst, " new=", 5); dst += 5;
     dst = put_u32(dst, m);
     __builtin_memcpy(dst, " hunks=0 deleted=0 inserted=0", 29); dst += 29;
-    if (IS_JSON) { *dst++ = '\\'; *dst++ = 'n'; } else *dst++ = '\n';
+    if (IS_JSON) { *dst++ = '\\'; *dst++ = 'n'; *dst++ = '"'; } else *dst++ = '\n';
     g_out_pos = (uint32_t)(dst - g_out_buf);
+#ifdef JSON_ONLY
+    out_flush_now();
+#endif
     return ST_OK;
   }
 
@@ -1222,7 +1245,19 @@ static __attribute__((noinline)) int diff_and_emit(uint32_t n, uint32_t m, int o
   int32_t num_changes = solve_kadane_rect((int32_t)prefix, (int32_t)prefix, (int32_t)a_end, (int32_t)b_end,
                                           0, 0, 0, arena_off, &changes);
   if (num_changes < 0) return ST_ERR;
+#ifdef JSON_ONLY
+  // [g_a_id..g_ht) is now 100% dead; write JSON case framing into overlaid g_out_buf and emit!
+  g_out_pos = 0;
+  g_out_buf[0] = (g_case_idx == 0 ? '[' : ',');
+  g_out_buf[1] = '"';
+  g_out_pos = 2u;
+#endif
   emit_hunks(changes, num_changes, n, m, old_bare, new_bare);
+#ifdef JSON_ONLY
+  if (g_out_pos + 2u > OUT_CAP) out_flush_now();
+  g_out_buf[g_out_pos++] = '"';
+  out_flush_now();
+#endif
   return ST_OK;
 }
 
@@ -1765,16 +1800,8 @@ int32_t process_next_case(uint32_t pos_abs, uint32_t end_abs) {
     if (rc != ST_OK) return rc;
   }
 
-  if (g_out_pos + 4u > OUT_CAP) out_flush_now();
-  g_out_buf[g_out_pos++] = (g_case_idx == 0 ? '[' : ',');
-  g_out_buf[g_out_pos++] = '"';
-
   int rc = diff_and_emit(n, m, old_bare, new_bare);
   if (rc != ST_OK) return rc;
-
-  if (g_out_pos + 2u > OUT_CAP) out_flush_now();
-  g_out_buf[g_out_pos++] = '"';
-  if (g_out_pos >= OUT_FLUSH) out_flush_now();
 
   g_case_idx++;
   g_ctrl[2] = g_out_pos;

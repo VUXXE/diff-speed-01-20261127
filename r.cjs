@@ -10,7 +10,7 @@ const SOFT_FILL = 2621440;
 const INIT_LINE_CAP = 42000;
 const INIT_HT_CAP = 65536;
 
-const memory = new WebAssembly.Memory({ initial: 86 });
+const memory = new WebAssembly.Memory({ initial: 76 });
 let u8 = new Uint8Array(memory.buffer);
 let ctrl;
 const outFd = fs.openSync(OUTPUT_DIR + '/answers.json', 'w', 0o644);
